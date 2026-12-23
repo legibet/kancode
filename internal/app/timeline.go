@@ -414,10 +414,11 @@ func (r timelineRow) key() string {
 	return ""
 }
 
-// mergeTimelineRows combines local history entries and loaded Git commits
-// in descending chronological order. While Git has unloaded older pages,
-// local entries older than the oldest loaded commit wait until Load More
-// advances the frontier, avoiding jumps above already-visible commits.
+// mergeTimelineRows combines local history entries and loaded Git commits,
+// which come in Git's order, in descending chronological order. While Git
+// has unloaded older pages, local entries older than the oldest loaded
+// commit wait until Load More advances the frontier, avoiding jumps above
+// already-visible commits.
 func mergeTimelineRows(file string, local []localhistory.Entry, commits []git.FileLogEntry, moreGit, gitLoading, showLocal, showGit bool) []timelineRow {
 	var loc []localhistory.Entry
 	if showLocal {
@@ -457,6 +458,9 @@ func mergeTimelineRows(file string, local []localhistory.Entry, commits []git.Fi
 	for i := range com {
 		items = append(items, item{t: com[i].CommitDate, commit: &com[i]})
 	}
+	// Commits of the same second stay as Git lists them, a commit above
+	// its parent: rebased and scripted commits share their dates, and the
+	// sort is stable.
 	slices.SortStableFunc(items, func(a, b item) int {
 		if c := b.t.Compare(a.t); c != 0 {
 			return c
@@ -469,9 +473,6 @@ func mergeTimelineRows(file string, local []localhistory.Entry, commits []git.Fi
 		}
 		if a.local != nil && b.local != nil {
 			return cmp.Compare(b.local.ID, a.local.ID)
-		}
-		if a.commit != nil && b.commit != nil {
-			return cmp.Compare(a.commit.OID, b.commit.OID)
 		}
 		return 0
 	})

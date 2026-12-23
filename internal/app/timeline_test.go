@@ -58,6 +58,27 @@ func TestMergeTimelineRows(t *testing.T) {
 	}
 }
 
+// Commits of the same second, as a rebase or a script makes them, stay in
+// Git's order, a commit above its parent, whatever their IDs.
+func TestMergeTimelineRowsSameCommitDate(t *testing.T) {
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	com := []git.FileLogEntry{
+		{OID: "b3", CommitDate: t0},
+		{OID: "a2", CommitDate: t0},
+		{OID: "c1", CommitDate: t0},
+	}
+	rows := mergeTimelineRows("/a.go", nil, com, false, false, true, true)
+	want := []string{"/a.go\x00g:b3", "/a.go\x00g:a2", "/a.go\x00g:c1"}
+	if len(rows) != len(want) {
+		t.Fatalf("got %d rows, want %d: %+v", len(rows), len(want), rows)
+	}
+	for i := range want {
+		if rows[i].key() != want[i] {
+			t.Errorf("row[%d] = %q, want %q", i, rows[i].key(), want[i])
+		}
+	}
+}
+
 func TestMergeTimelineRowsSkewedCommitDate(t *testing.T) {
 	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	loc := []localhistory.Entry{
