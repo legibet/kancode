@@ -123,14 +123,20 @@ func (a *App) onHistoryChanged(paths []string) {
 	})
 }
 
+// activeTab returns the focused group's active tab reactively, nil when
+// no tab is open.
+func (sess *Session) activeTab() *Tab {
+	g := sess.focused.Get()
+	if g == nil {
+		return nil
+	}
+	return g.active()
+}
+
 // activeTabFile returns the active tab's file path reactively: "" when no
 // tab is open or the active tab is untitled/terminal.
 func (sess *Session) activeTabFile() string {
-	g := sess.focused.Get()
-	if g == nil {
-		return ""
-	}
-	t := g.active()
+	t := sess.activeTab()
 	if t == nil {
 		return ""
 	}
@@ -140,11 +146,7 @@ func (sess *Session) activeTabFile() string {
 // activeTimelineKey returns the Timeline row key corresponding to the
 // focused tab when it is a history diff, for row selection highlighting.
 func (sess *Session) activeTimelineKey() string {
-	g := sess.focused.Get()
-	if g == nil {
-		return ""
-	}
-	t := g.active()
+	t := sess.activeTab()
 	if t == nil || t.diff == nil {
 		return ""
 	}

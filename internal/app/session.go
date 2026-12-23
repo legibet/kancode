@@ -45,6 +45,9 @@ type Session struct {
 	gitTasks  []*gitTask          // the operations running
 	gitNotice *ui.Signal[*notice] // the last operation's failure
 	collapsed *ui.Set[string]     // groups of changes collapsed, by title
+	// changeSel is the row chosen in the list of changes, uncommitted or
+	// compared, which follows the active tab (followTab).
+	changeSel *ui.Signal[string]
 
 	compareTarget *ui.Signal[string] // "" for the uncommitted changes
 	comparison    *ui.Signal[*git.Comparison]
@@ -106,6 +109,7 @@ func newSession(w *Window, root string, repo *git.Repo) *Session {
 		gitOp:      ui.NewSignal(""),
 		gitNotice:  ui.NewSignalFunc[*notice](nil, nil),
 		collapsed:  ui.NewSet[string](),
+		changeSel:  ui.NewSignal(""),
 
 		compareTarget: ui.NewSignal(""),
 		history:       newHistory(),

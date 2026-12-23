@@ -315,20 +315,20 @@ func (sess *Session) compareList(c *git.Comparison, target string) {
 		emptyNote("No changes", "The working tree matches the merge base.")
 		return
 	}
-	ui.List(c.Changes, func(ch git.Change) string { return ch.Path }, func(ch git.Change, _ ui.ListRow) {
+	key := func(ch git.Change) string { return ch.Path }
+	spec := func(ch git.Change) diffSpec {
+		return diffSpec{kind: diffCompare, path: ch.Path, orig: ch.OrigPath, rev: c.BaseOID, target: target}
+	}
+	list := ui.List(c.Changes, key, func(ch git.Change, lr ui.ListRow) {
 		abs := filepath.Join(sess.root, filepath.FromSlash(ch.Path))
-		spec := diffSpec{kind: diffCompare, path: ch.Path, orig: ch.OrigPath, rev: c.BaseOID, target: target}
 		name, dir := path.Base(ch.Path), path.Dir(ch.Path)
 		if dir == "." {
 			dir = ""
 		}
+		// A click shows the diff as a preview; a double click keeps it, as
+		// the list activates the row.
+		lr.Element().OnClick(func() { sess.openDiff(spec(ch), true) })
 		ui.Row().Style(fileRow, s.PaddingLeft(10)).Group().Tooltip(ch.Path).
-			OnClick(func() { sess.openDiff(spec, true) }).
-			OnPointer(func(ev ui.PointerEvent) {
-				if ev.Kind == ui.PointerPress && ev.Clicks == 2 {
-					sess.openDiff(spec, false)
-				}
-			}).
 			Children(func() {
 				ui.Icon(fileIcon(name)).Style(treeIcon)
 				ui.RichText(func() {
@@ -345,8 +345,13 @@ func (sess *Session) compareList(c *git.Comparison, target string) {
 				ui.Text(string(ch.Status)).Style(s.Width(12), s.NoShrink(true), s.FontSize(11), strong,
 					s.TextAlign(s.Center), s.TextColor(letterColor(ch.Status)))
 			})
-	}).RowHeight(26).RowStyle(rowLook).Label("Changes since the merge base").
+	})
+	followTab(list, sess.changeSel, func() string { return sess.worktreeFileOf(sess.activeTab()) },
+		func() []git.Change { return c.Changes }, key)
+	list.OnActivate(func(ch git.Change) { sess.openDiff(spec(ch), false) })
+	list.RowHeight(26).RowStyle(rowLook).Label("Changes since the merge base").
 		Style(grow, s.Width(s.Fill), s.Background(s.Transparent), s.PaddingX(4))
+	sess.win.chordFirst(list.Element)
 }
 
 // compareRead runs the comparison for refreshGit, off the main thread.

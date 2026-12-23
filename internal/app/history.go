@@ -27,6 +27,8 @@ type history struct {
 	commits *ui.Signal[[]git.LogEntry]
 	more    *ui.Signal[bool]                    // the branch has commits not listed yet
 	files   *ui.Signal[map[string][]git.Change] // of the expanded commits
+	// selected is the row chosen, which follows the active tab (followTab).
+	selected *ui.Signal[string]
 	// bodies are the message bodies of the commits whose cards opened:
 	// the log reads subjects only. A commit's message never changes, so
 	// they stay as HEAD moves.
@@ -37,12 +39,13 @@ type history struct {
 
 func newHistory() *history {
 	return &history{
-		open:    ui.NewSignal(false),
-		height:  ui.NewSignal[float32](240),
-		commits: ui.NewSignalFunc([]git.LogEntry(nil), nil),
-		more:    ui.NewSignal(false),
-		files:   ui.NewSignalFunc(map[string][]git.Change{}, nil),
-		bodies:  ui.NewSignalFunc(map[string]string{}, nil),
+		open:     ui.NewSignal(false),
+		height:   ui.NewSignal[float32](240),
+		commits:  ui.NewSignalFunc([]git.LogEntry(nil), nil),
+		more:     ui.NewSignal(false),
+		files:    ui.NewSignalFunc(map[string][]git.Change{}, nil),
+		selected: ui.NewSignal(""),
+		bodies:   ui.NewSignalFunc(map[string]string{}, nil),
 	}
 }
 
@@ -122,10 +125,13 @@ func (r historyRow) key() string {
 	case r.more:
 		return "more"
 	case r.change != nil:
-		return r.commit.OID + ":" + r.change.Path
+		return commitFileKey(r.commit.OID, r.change.Path)
 	}
 	return r.commit.OID
 }
+
+// commitFileKey is the key of the row of a file a commit changed.
+func commitFileKey(oid, path string) string { return oid + ":" + path }
 
 var (
 	// historyHeader heads the sections at the foot of the sidebar (Git's
@@ -177,16 +183,34 @@ func (sess *Session) historyList() {
 		return out
 	}, nil)
 	ui.Show(func() bool { return len(h.commits.Get()) > 0 }, func() {
-		list := ui.List(rows, historyRow.key, func(r historyRow, _ ui.ListRow) {
+		list := ui.List(rows, historyRow.key, func(r historyRow, lr ui.ListRow) {
 			switch {
 			case r.more:
 				ui.Row().Style(commitRow, s.PaddingLeft(24), muted).Role(ui.RoleButton).
 					OnClick(func() { sess.loadHistory(len(h.commits.Peek())) }).
 					Children(func() { ui.Text("Load More") })
 			case r.change != nil:
-				sess.commitFileRow(r.commit, *r.change)
+				sess.commitFileRow(r.commit, *r.change, lr.Element())
 			default:
 				sess.commitRowView(r.commit)
+			}
+		})
+		followTab(list, h.selected, func() string {
+			if t := sess.activeTab(); t != nil && t.diff != nil && t.diff.spec.kind == diffCommit {
+				return commitFileKey(t.diff.spec.rev, t.diff.spec.path)
+			}
+			return ""
+		}, rows.Peek, historyRow.key)
+		// Enter does what a click on a commit and a double click on a file
+		// do.
+		list.OnActivate(func(r historyRow) {
+			switch {
+			case r.more:
+				sess.loadHistory(len(h.commits.Peek()))
+			case r.change != nil:
+				sess.openDiff(commitDiff(r.commit, *r.change), false)
+			default:
+				sess.toggleCommit(r.commit)
 			}
 		})
 		list.RowHeight(26).RowStyle(rowLook).Label("History").Style(grow, s.Width(s.Fill), s.Background(s.Transparent), s.PaddingX(4))
@@ -284,23 +308,26 @@ func (sess *Session) commitCardView(c git.LogEntry) {
 	})
 }
 
-func (sess *Session) commitFileRow(c git.LogEntry, ch git.Change) {
+// commitDiff is the diff of a file a commit changed, against its first
+// parent.
+func commitDiff(c git.LogEntry, ch git.Change) diffSpec {
 	parent := ""
 	if len(c.Parents) > 0 {
 		parent = c.Parents[0]
 	}
-	spec := diffSpec{kind: diffCommit, path: ch.Path, orig: ch.OrigPath, rev: c.OID, parent: parent}
+	return diffSpec{kind: diffCommit, path: ch.Path, orig: ch.OrigPath, rev: c.OID, parent: parent}
+}
+
+// commitFileRow fills row, the list's, with a file a commit changed.
+func (sess *Session) commitFileRow(c git.LogEntry, ch git.Change, row ui.Element) {
 	name, dir := path.Base(ch.Path), path.Dir(ch.Path)
 	if dir == "." {
 		dir = ""
 	}
+	// A click shows the diff as a preview; a double click keeps it, as
+	// the list activates the row.
+	row.OnClick(func() { sess.openDiff(commitDiff(c, ch), true) })
 	ui.Row().Style(fileRow, s.PaddingLeft(22)).Tooltip(ch.Path).
-		OnClick(func() { sess.openDiff(spec, true) }).
-		OnPointer(func(ev ui.PointerEvent) {
-			if ev.Kind == ui.PointerPress && ev.Clicks == 2 {
-				sess.openDiff(spec, false)
-			}
-		}).
 		Children(func() {
 			ui.Icon(fileIcon(name)).Style(treeIcon)
 			ui.RichText(func() {

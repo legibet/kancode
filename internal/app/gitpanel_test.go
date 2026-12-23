@@ -1,12 +1,106 @@
 package app
 
 import (
+	"fmt"
 	"image"
+	"path/filepath"
 	"testing"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/legibet/kancode/internal/git"
 )
+
+// The list of changes chooses the row of what the active tab shows, and
+// scrolls to it: the staged change for a diff of the index, else the
+// file's change in the worktree before what is staged of it. A tab that
+// shows no change leaves no row chosen.
+func TestChangesFollowActiveTab(t *testing.T) {
+	sess := testSession(t)
+	entries := []git.Entry{
+		{Kind: git.Changed, X: 'M', Y: 'M', Path: "both.png"},
+		{Kind: git.Changed, X: 'A', Y: '.', Path: "staged.png"},
+	}
+	for i := range 40 {
+		entries = append(entries, git.Entry{Kind: git.Untracked, X: '?', Y: '?', Path: fmt.Sprintf("new%02d.png", i)})
+	}
+	sess.status.Set(&git.Status{Entries: entries})
+
+	const height = 260 // ten rows
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(260), s.Height(height)).Children(sess.changesList)
+	}, 260, height)
+	defer tt.Close()
+	show := func(tab *Tab) {
+		sess.focused.Peek().add(tab, false)
+		tt.Advance(20 * time.Millisecond)
+	}
+	file := func(rel string) *Tab { return sess.viewerTab(tabImage, filepath.Join(sess.root, rel), false) }
+	chosen := func(want string) {
+		t.Helper()
+		if got := sess.changeSel.Peek(); got != want {
+			t.Fatalf("row chosen %q, want %q", got, want)
+		}
+	}
+	inView := func(name string) bool {
+		r, ok := tt.Find(name)
+		return ok && r.Y >= 0 && r.Y+r.H <= height
+	}
+
+	// A click chooses the row and opens it.
+	if err := tt.Click("new03.png"); err != nil {
+		t.Fatal(err)
+	}
+	chosen(changeKey(groupChanges, "new03.png"))
+	if got := sess.activeTabFile(); got != filepath.Join(sess.root, "new03.png") {
+		t.Fatalf("active file %q after a click on new03.png's row", got)
+	}
+	// A click opens a preview tab, a double click one that stays.
+	preview := func() bool { return sess.focused.Peek().active().preview.Peek() }
+	if !preview() {
+		t.Fatal("a click opened a tab that stays")
+	}
+	row, _ := tt.Find("new04.png")
+	tt.ClickAt(row.Center())
+	tt.ClickCount(row.Center(), 2)
+	if got := sess.activeTabFile(); got != filepath.Join(sess.root, "new04.png") || preview() {
+		t.Fatalf("active file %q, preview %v after a double click on new04.png's row", got, preview())
+	}
+	chosen(changeKey(groupChanges, "new04.png"))
+	// Folding a group leaves the row chosen as it is.
+	if err := tt.Click("Staged Changes"); err != nil {
+		t.Fatal(err)
+	}
+	chosen(changeKey(groupChanges, "new04.png"))
+	if !sess.collapsed.PeekHas("Staged Changes") {
+		t.Fatal("a click on the header did not fold its group")
+	}
+
+	show(file("both.png"))
+	chosen(changeKey(groupChanges, "both.png"))
+	show(sess.newDiffTab(diffSpec{kind: diffStaged, path: "both.png"}, false))
+	chosen(changeKey(groupStaged, "both.png"))
+	show(file("staged.png"))
+	chosen(changeKey(groupStaged, "staged.png"))
+	show(sess.newDiffTab(diffSpec{kind: diffUnstaged, path: "new35.png"}, false))
+	chosen(changeKey(groupChanges, "new35.png"))
+	if !inView("new35.png") {
+		t.Fatal("the active tab's row is not in view")
+	}
+	// A commit's version of a changed file is not the worktree's.
+	show(sess.newDiffTab(diffSpec{kind: diffCommit, path: "both.png", rev: "abc"}, false))
+	chosen("")
+	show(file("unchanged.png"))
+	chosen("")
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %+v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %+v", se)
+	}
+}
 
 // Row actions collapse until their row is hovered; each hover draws them,
 // not only the first.

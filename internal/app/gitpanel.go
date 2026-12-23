@@ -47,8 +47,11 @@ func (r changeRow) key() string {
 	if r.header {
 		return fmt.Sprint("h", r.group)
 	}
-	return fmt.Sprint(r.group, ":", r.entry.Path)
+	return changeKey(r.group, r.entry.Path)
 }
+
+// changeKey is the key of the row of a group's file.
+func changeKey(g changeGroup, path string) string { return fmt.Sprint(g, ":", path) }
 
 // notice is a failed Git operation, shown until dismissed.
 type notice struct {
@@ -588,7 +591,17 @@ func (sess *Session) changesList() {
 			if r.header {
 				sess.groupHeaderRow(r)
 			} else {
-				sess.fileChangeRow(r)
+				sess.fileChangeRow(r, lr.Element())
+			}
+		})
+		followTab(list, sess.changeSel, sess.activeChange, rows.Peek, changeRow.key)
+		// Enter does what a click on a header and a double click on a file
+		// do.
+		list.OnActivate(func(r changeRow) {
+			if r.header {
+				sess.toggleGroup(r.group)
+			} else {
+				sess.openChange(r, false)
 			}
 		})
 		list.RowHeight(26).RowStyle(rowLook).Label("Changes").Style(grow, s.Width(s.Fill), s.Background(s.Transparent), s.PaddingX(4))
@@ -600,15 +613,79 @@ func (sess *Session) changesList() {
 	})
 }
 
+// followTab has a list of the Git panel choose the row of what the active
+// tab shows, of the key shown returns, and scroll to it, as the file tree
+// does with the active file's row. "" and a key no row has choose none:
+// no row stays chosen once the tab shows something else. Until then the
+// row chosen is the user's to move.
+func followTab[T any](list *ui.ListElement[T, string], sel *ui.Signal[string], shown func() string, rows func() []T, key func(T) string) {
+	list.Select(sel).SelectionColor(selectionWash)
+	ui.Watch(shown, func(k, _ string) {
+		sel.Set(k)
+		if i := slices.IndexFunc(rows(), func(r T) bool { return key(r) == k }); i >= 0 {
+			list.ScrollTo(i, 0)
+		}
+	})
+}
+
+// worktreeFileOf returns the worktree's file a tab shows, relative to the
+// worktree: the file's own tab, or a diff whose new side is the file, not
+// a version Git or local history keeps. "" for none.
+func (sess *Session) worktreeFileOf(t *Tab) string {
+	if t == nil || t.diff != nil && !t.diff.spec.onWorktree() {
+		return ""
+	}
+	p := t.filePath()
+	if p == "" {
+		return ""
+	}
+	rel, _ := relWithin(sess.root, p)
+	return rel
+}
+
+// activeChange returns the key of the row of the uncommitted changes that
+// the active tab shows, "" for none: the staged change's for a diff of the
+// index, else that of the worktree's file, among the changes not staged
+// before those staged, as VS Code picks it.
+func (sess *Session) activeChange() string {
+	t := sess.activeTab()
+	if t != nil && t.diff != nil && t.diff.spec.kind == diffStaged {
+		return changeKey(groupStaged, t.diff.spec.path)
+	}
+	rel, st := sess.worktreeFileOf(t), sess.status.Get()
+	if rel == "" || st == nil {
+		return ""
+	}
+	for _, e := range st.Entries {
+		if e.Path != rel {
+			continue
+		}
+		switch {
+		case e.Kind == git.Unmerged:
+			return changeKey(groupConflicts, rel)
+		case e.Unstaged():
+			return changeKey(groupChanges, rel)
+		case e.Staged():
+			return changeKey(groupStaged, rel)
+		}
+	}
+	return ""
+}
+
+func (sess *Session) toggleGroup(g changeGroup) {
+	title := groupTitles[g]
+	if sess.collapsed.Has(title) {
+		sess.collapsed.Delete(title)
+	} else {
+		sess.collapsed.Add(title)
+	}
+}
+
+// groupHeaderRow is a group's header. The click is its own, not the
+// list's row's: folding a group leaves the row chosen as it is.
 func (sess *Session) groupHeaderRow(r changeRow) {
 	title := groupTitles[r.group]
-	ui.Row().Style(groupHeader).Group().OnClick(func() {
-		if sess.collapsed.Has(title) {
-			sess.collapsed.Delete(title)
-		} else {
-			sess.collapsed.Add(title)
-		}
-	}).Children(func() {
+	ui.Row().Style(groupHeader).Group().OnClick(func() { sess.toggleGroup(r.group) }).Children(func() {
 		ui.Show(func() bool { return sess.collapsed.Has(title) }, func() {
 			ui.Icon(icChevronRight).Style(s.Width(12), s.Height(12))
 		}, func() {
@@ -641,29 +718,28 @@ func (sess *Session) groupEntries(g changeGroup) []git.Entry {
 	return out
 }
 
-func (sess *Session) fileChangeRow(r changeRow) {
+// openChange shows a change of the panel, as a preview tab when asked:
+// its diff, or the file as it is when untracked or conflicted.
+func (sess *Session) openChange(r changeRow, preview bool) {
+	if spec, ok := diffOfRow(r); ok {
+		sess.openDiff(spec, preview)
+		return
+	}
+	sess.openFile(filepath.Join(sess.root, filepath.FromSlash(r.entry.Path)), openOptions{preview: preview})
+}
+
+// fileChangeRow fills row, the list's, with a file of a group.
+func (sess *Session) fileChangeRow(r changeRow, row ui.Element) {
 	e := r.entry
 	name, dir := path.Base(e.Path), path.Dir(e.Path)
 	if dir == "." {
 		dir = ""
 	}
 	abs := filepath.Join(sess.root, filepath.FromSlash(e.Path))
-	// A click shows the change as a preview, a double click keeps it;
-	// untracked and conflicted files open as they are.
-	open := func(preview bool) {
-		if spec, ok := diffOfRow(r); ok {
-			sess.openDiff(spec, preview)
-		} else {
-			sess.openFile(abs, openOptions{preview: preview})
-		}
-	}
+	// A click shows the change as a preview; a double click keeps it, as
+	// the list activates the row.
+	row.OnClick(func() { sess.openChange(r, true) })
 	ui.Row().Style(fileRow).Group().Tooltip(e.Path).
-		OnClick(func() { open(true) }).
-		OnPointer(func(ev ui.PointerEvent) {
-			if ev.Kind == ui.PointerPress && ev.Clicks == 2 {
-				open(false)
-			}
-		}).
 		Children(func() {
 			ui.Icon(fileIcon(name)).Style(treeIcon)
 			ui.RichText(func() {
