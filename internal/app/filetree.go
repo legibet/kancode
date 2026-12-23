@@ -36,7 +36,8 @@ type fileTree struct {
 	root     *fileNode
 	open     *ui.Set[string]
 	selected *ui.Signal[string]
-	el       ui.Element // the tree's element, while shown
+	scrollTo *ui.Signal[string] // the row to scroll to once the tree has it, "" for none
+	el       ui.Element         // the tree's element, while shown
 
 	edit   *ui.Signal[*treeEdit] // the name being typed, if one is
 	dropOn *ui.Signal[*fileNode] // the folder a row dragged would go in
@@ -48,6 +49,7 @@ func newFileTree(sess *Session) *fileTree {
 		root:     newDirNode("", ""),
 		open:     ui.NewSet[string](),
 		selected: ui.NewSignal(""),
+		scrollTo: ui.NewSignal(""),
 		edit:     ui.NewSignal[*treeEdit](nil),
 		dropOn:   ui.NewSignal[*fileNode](nil),
 	}
@@ -160,6 +162,66 @@ func readEntries(dir string) ([]entry, error) {
 		out = append(out, entry{name, isDir})
 	}
 	return out, err
+}
+
+// show opens the folders above rel and chooses its row, which the tree
+// scrolls to once it has read them.
+func (t *fileTree) show(rel string) {
+	for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+		t.open.Add(d)
+	}
+	t.selected.Set(rel)
+	t.scrollTo.Set(rel)
+}
+
+// follow shows the row of file, the active tab's, as VS Code's
+// explorer.autoReveal does. A file out of the worktree has no row, and
+// what git ignores is left alone: going to a definition in a dependency
+// would open its folders in the tree, which is why VS Code's
+// explorer.autoRevealExclude leaves node_modules out.
+func (t *fileTree) follow(file string) {
+	rel, ok := relWithin(t.sess.root, file)
+	if !ok || isIgnored(t.sess.ignored.Peek(), rel) {
+		return
+	}
+	t.show(rel)
+}
+
+// rowOf returns the index of rel's row among the rows the tree shows, -1
+// while it has none or it may still move: a folder above it is closed,
+// or one open before it is not read yet, whose rows will come above it.
+// It walks the rows as ui.Tree does, so a binding reading it follows
+// them, but leaves starting the reads to the tree (children): asked
+// here too, a folder would be read twice.
+func (t *fileTree) rowOf(rel string) int {
+	if rel == "" {
+		return -1
+	}
+	row := 0
+	// find reports whether the walk ends in dir: at rel's row, or at a
+	// folder not read yet.
+	var find func(dir *fileNode) bool
+	find = func(dir *fileNode) bool {
+		kids := t.withEdit(dir, dir.kids.Get())
+		if !dir.loaded {
+			row = -1
+			return true
+		}
+		for _, n := range kids {
+			if n.rel == rel {
+				return true
+			}
+			row++
+			if n.dir && t.open.Has(n.rel) && find(n) {
+				return true
+			}
+		}
+		return false
+	}
+	if !find(t.root) {
+		return -1
+	}
+	return row
 }
 
 // mergeEntries makes the node's children from entries, keeping the nodes
@@ -308,6 +370,25 @@ func (sess *Session) fileTreeList() {
 			}
 		})
 	tree.Ref(&t.el)
+	// The tree follows the active file while it shows, and catches up as
+	// it shows again.
+	ui.Watch(sess.activeTabFile, func(file, _ string) { t.follow(file) })
+	// The folders above a row may still be read as it is to be shown: it
+	// is scrolled to, by as little as shows it, once the tree has it.
+	ui.Watch(func() int { return t.rowOf(t.scrollTo.Get()) }, func(row, _ int) {
+		if row >= 0 {
+			tree.ScrollTo(row, 0)
+			t.scrollTo.Set("")
+		}
+	})
+	// Not once the user chose another row meanwhile, nor, the row never
+	// having come, as the tree shows again.
+	ui.Watch(t.selected.Get, func(rel, _ string) {
+		if rel != t.scrollTo.Peek() {
+			t.scrollTo.Set("")
+		}
+	})
+	ui.OnCleanup(func() { t.scrollTo.Set("") })
 	// Return renames and ⌘↓ opens, as in VS Code on macOS: the keymap
 	// takes them before the tree would activate the row or go to the end.
 	t.el.OnKey(func(ev ui.KeyEvent) bool {

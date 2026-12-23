@@ -147,6 +147,15 @@ func (sess *Session) rel(path string) string {
 	return filepath.ToSlash(r)
 }
 
+// displayPath returns path as the chrome shows it: relative to the
+// worktree for a file in it, else in full, with the home directory as ~.
+func (sess *Session) displayPath(path string) string {
+	if rel, ok := relWithin(sess.root, path); ok {
+		return rel
+	}
+	return abbreviateHome(path)
+}
+
 type openOptions struct {
 	preview bool        // replace the group's preview tab, as a single click does
 	group   *Group      // nil: the focused group

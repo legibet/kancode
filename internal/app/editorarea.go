@@ -849,7 +849,7 @@ func (sess *Session) tabItem(g *Group, tabs *ui.TabsParts, t *Tab) {
 	dragged := ui.NewSignal(false)
 	tooltip := func() string {
 		if p := t.filePath(); p != "" {
-			return sess.rel(p)
+			return sess.displayPath(p)
 		}
 		return t.title()
 	}

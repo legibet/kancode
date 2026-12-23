@@ -253,18 +253,15 @@ func (t *fileTree) move(n, dir *fileNode, name string) {
 	})
 }
 
-// reveal reads again the directory of rel, opening the folders above it,
-// and chooses its row.
+// reveal reads again the directory of rel, which a file operation
+// changed, and shows rel's row.
 func (t *fileTree) reveal(rel string) {
 	dir := path.Dir(rel)
-	for d := dir; d != "."; d = path.Dir(d) {
-		t.open.Add(d)
-	}
 	if dir == "." {
 		dir = ""
 	}
 	t.reload(dir)
-	t.selected.Set(rel)
+	t.show(rel)
 }
 
 // drop moves n into dir, once confirmed, as dragging rows can go wrong
@@ -330,7 +327,10 @@ func (t *fileTree) dirFor(n *fileNode) *fileNode {
 	return n.parent
 }
 
-// chosen returns the node of the row chosen in the tree, nil for none.
+// chosen returns the node of the row chosen in the tree, nil for none:
+// the path chosen may have no row, as the active tab's file, which the
+// tree follows, once it is gone, with a file where a folder above it
+// was.
 func (t *fileTree) chosen() *fileNode {
 	rel := t.selected.Peek()
 	if rel == "" {
@@ -338,6 +338,9 @@ func (t *fileTree) chosen() *fileNode {
 	}
 	n := t.root
 	for name := range strings.SplitSeq(rel, "/") {
+		if !n.dir {
+			return nil
+		}
 		i := slices.IndexFunc(n.kids.Peek(), func(k *fileNode) bool { return k.name == name })
 		if i < 0 {
 			return nil
@@ -456,6 +459,17 @@ func init() {
 		&command{id: "workbench.action.files.revealActiveFileInWindows", category: "File", title: revealActiveInOS,
 			enabled: func(w *Window) bool { return w.activeFile() != "" },
 			run:     func(w *Window) { w.reveal(w.activeFile()) }},
+		// As in VS Code, the Explorer takes the keyboard. Asked for, it
+		// shows what git ignores too, which the tree doesn't follow.
+		&command{id: "workbench.files.action.showActiveFileInExplorer", category: "File", title: "Reveal Active File in Explorer View", folder: true,
+			enabled: func(w *Window) bool { _, ok := relWithin(w.session.Peek().root, w.activeFile()); return ok },
+			run: func(w *Window) {
+				sess := w.session.Peek()
+				rel, _ := relWithin(sess.root, w.activeFile())
+				w.sideView.Set(viewFiles)
+				sess.tree.show(rel)
+				w.focusSideBar()
+			}},
 	)
 }
 

@@ -2,6 +2,8 @@ package app
 
 import (
 	"fmt"
+	"path/filepath"
+	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -14,13 +16,16 @@ var (
 	statusItem = s.Of(noWrap, s.FontFeatures("tnum"))
 )
 
-// statusBar is the quiet bar under the editor: the branch, modes and
-// anomalies on the left, the focused editor's position and format on the
-// right.
+// statusBar is the quiet bar under the editor: the branch, modes,
+// anomalies and the active file on the left, the focused editor's
+// position and format on the right.
 func (w *Window) statusBar() {
 	ui.Row().Style(statusBar).Children(func() {
 		ui.DynamicOn(w.session.Get, (*Session).branchItem)
-		ui.Text(w.chord.Get).Style(statusItem, s.TextColor(s.Palette.Text))
+		// Empty, the text would still take a gap of the bar.
+		ui.Show(func() bool { return w.chord.Get() != "" }, func() {
+			ui.Text(w.chord.Get).Style(statusItem, s.TextColor(s.Palette.Text))
+		})
 		// A failed watch misses changes until the session is read again;
 		// a worktree removed has nothing left to watch.
 		ui.Show(func() bool {
@@ -37,7 +42,11 @@ func (w *Window) statusBar() {
 					ui.Text("Not watching changes · Refresh")
 				})
 		})
-		ui.Spacer()
+		// The active file has the room the rest leaves, so that a long path
+		// is cut before anything else is.
+		ui.Row().Style(s.Grow(1), s.Basis(0), s.MinWidth(0)).Children(func() {
+			ui.DynamicOn(w.session.Get, (*Session).fileItem)
+		})
 		ui.Dynamic(func() {
 			// A Markdown tab showing its preview has no caret to tell of.
 			t := w.session.Get().focused.Get().active()
@@ -117,6 +126,50 @@ func (sess *Session) branchItem() {
 				OnClick(func() { w.showView(viewGit) }).Children(func() {
 				ui.Icon(icAlert).Style(s.Width(12), s.Height(12), s.NoShrink(true))
 				ui.Text("Git failed").Style(noWrap)
+			})
+		})
+	})
+}
+
+// fileItem tells where the file of the focused group's tab is, which the
+// tab's title, the file's name, doesn't: among files of one name, or with
+// the tree out of sight. A click shows the file in the Explorer, or in
+// the system's file manager when it is out of the worktree, where the
+// tree has no row for it.
+func (sess *Session) fileItem() {
+	w := sess.win
+	inTree := func() bool { _, ok := relWithin(sess.root, sess.activeTabFile()); return ok }
+	// The path shown, split before the separator its name follows.
+	parts := func() (folders, name string) {
+		path := sess.displayPath(sess.activeTabFile())
+		// A worktree's paths have slashes, others the system's separator.
+		i := max(strings.LastIndexAny(path, "/"+string(filepath.Separator)), 0)
+		return path[:i], path[i:]
+	}
+	ui.Show(func() bool { return sess.activeTabFile() != "" }, func() {
+		// The keyboard stays in the editor until the Explorer takes it.
+		// Short of room, the folders are cut first: the file's name, which
+		// tells the most, only where it alone doesn't fit.
+		ui.Row().Style(statusButton).Role(ui.RoleButton).Focusable().KeepFocus().
+			Label(func() string { return "File " + sess.displayPath(sess.activeTabFile()) }).
+			Tooltip(func() string {
+				path := sess.displayPath(sess.activeTabFile())
+				if inTree() {
+					return path + " · Reveal in Explorer View"
+				}
+				return path + " · " + revealInOS
+			}).
+			OnClick(func() {
+				if ui.Untrack(inTree) {
+					w.runCommand("workbench.files.action.showActiveFileInExplorer")
+				} else {
+					w.reveal(w.activeFile())
+				}
+			}).Children(func() {
+			ui.Icon(icFile).Style(s.Width(12), s.Height(12), s.NoShrink(true))
+			ui.Row().Style(s.MinWidth(0)).Children(func() {
+				ui.Text(func() string { folders, _ := parts(); return folders }).Style(ellipsis)
+				ui.Text(func() string { _, name := parts(); return name }).Style(s.SingleLine(true), s.NoShrink(true), s.MaxWidth(s.Fill))
 			})
 		})
 	})
