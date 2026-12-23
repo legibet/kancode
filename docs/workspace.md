@@ -1,6 +1,6 @@
 # Windows, Projects, and Worktrees
 
-Implementation: `internal/app/{window,project,session,state,cli}.go` and `resources/kan`.
+Implementation: `internal/app/{window,project,session,state,cli}.go` and `resources/darwin/kan`.
 
 ## One Window per Project, In-Window Worktrees
 

@@ -2,7 +2,13 @@
   "name": "KanCode",
   "identifier": "dev.legibet.kancode",
   "version": "0.1.0",
+  "copyright": "Copyright © 2026 legibet",
+  "license": "MIT",
   "out": "build",
+  "updates": {
+    "github": "legibet/kancode",
+    "publicKey": "dT+VqCpbRBz6oWAO5qlq4CQtY2cAmpBA9mR923aqRUY="
+  },
   "macos": {
     "icon": "icon/AppIcon.icon",
     "minimumSystemVersion": "26.0",
@@ -30,5 +36,12 @@
         }
       ]
     }
+  },
+  "linux": {
+    "maintainer": "legibet",
+    "comment": "Lightweight native code editor",
+    "categories": ["Development", "TextEditor"],
+    "command": ["kancode", "kan"],
+    "formats": ["deb", "rpm", "pkgbuild", "appimage"]
   }
 }

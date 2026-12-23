@@ -13,7 +13,7 @@ import (
 )
 
 // The kan command opens paths in KanCode from a terminal: a script among
-// the app's resources (resources/kan), which Install "kan" Command links
+// the app's resources (resources/darwin/kan), which Install "kan" Command links
 // into PATH, as VS Code installs `code`.
 
 const cliLink = "/usr/local/bin/kan"

@@ -49,6 +49,14 @@ Read the relevant document before changing behavior in its area:
 - [docs/previews.md](docs/previews.md): native Markdown rendering, lazy hidden-WebView Mermaid/MathJax renderer, and system WebView PDF viewer.
 - [docs/platform-constraints.md](docs/platform-constraints.md): verified MyGo `v1.0.0-beta.15`, Git, macOS/Windows/Linux, and `mygo-automation` constraints behind current workarounds.
 
+## Releases
+
+`.github/workflows/release.yml` builds all platforms, signs auto-updates (`MYGO_UPDATER_PRIVATE_KEY`), generates `SHA256SUMS`, and publishes a GitHub Release when a `v*` tag is pushed:
+
+1. Run `golangci-lint run && go tool mygo vet . && CGO_ENABLED=0 go test ./... && go test -race ./...`.
+2. Bump `"version"` in `mygo.json` (without leading `v`) and add a matching `## <version>` section in `CHANGELOG.md` (embedded into update manifests and used as GitHub Release notes).
+3. Commit, push `main`, then create and push tag `v<version>` (prerelease tags containing `-` publish as GitHub prereleases).
+
 ## Conventions
 
 - Pure Go with no cgo (`CGO_ENABLED=0` must build and pass tests).

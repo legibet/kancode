@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/document"
@@ -72,6 +73,7 @@ func Run() {
 	if !mygo.App.RequestSingleInstanceLock() {
 		return // the running instance opens what was asked
 	}
+	mygo.Use(updater.New(updater.Options{Language: "en"}))
 	// Started from Finder, the login shell's PATH takes a moment to read,
 	// and git is checked once it is: both while the app starts.
 	go func() { _, _ = gitVersion() }()

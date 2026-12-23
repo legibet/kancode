@@ -1,0 +1,207 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify tag matches mygo.json version
+        run: |
+          version="$(jq -r .version mygo.json)"
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "Tag $GITHUB_REF_NAME does not match mygo.json version v$version" >&2
+            exit 1
+          fi
+      - name: Verify CHANGELOG.md entry
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          if [ ! -f CHANGELOG.md ]; then
+            exit 0
+          fi
+          notes="$(awk -v ver="$version" '
+            /^[ ]{0,3}(`{3,}|~{3,})/ {
+              ch = substr($1, 1, 1)
+              len = length($1)
+              if (fence == "") { fence = ch; fwidth = len }
+              else if (fence == ch && len >= fwidth && $0 ~ /^[ ]{0,3}[`~]+[ ]*$/) { fence = ""; fwidth = 0 }
+            }
+            fence == "" && /^## / {
+              if (in_sec) exit
+              hdr = $2
+              sub(/^\[/, "", hdr); sub(/\].*$/, "", hdr); sub(/^v/, "", hdr)
+              if (hdr == ver) { in_sec = 1; next }
+            }
+            in_sec { lines[++n] = $0 }
+            END {
+              s = 1; while (s <= n && lines[s] ~ /^[[:space:]]*$/) s++
+              e = n; while (e >= s && lines[e] ~ /^[[:space:]]*$/) e--
+              for (i = s; i <= e; i++) print lines[i]
+            }
+          ' CHANGELOG.md)"
+          if [ -z "$notes" ]; then
+            echo "CHANGELOG.md has no release notes for $version" >&2
+            exit 1
+          fi
+
+  build:
+    needs: check
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: macOS, os: macos-26, platform: "darwin/universal" }
+          - { name: Linux, os: ubuntu-latest, platform: "linux/amd64,linux/arm64" }
+          - { name: Windows, os: ubuntu-latest, platform: "windows/amd64,windows/arm64" }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Install NSIS for Windows installers
+        if: matrix.name == 'Windows'
+        run: sudo apt-get update && sudo apt-get install -y nsis
+      - name: Build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
+        run: |
+          if [ -z "$MYGO_UPDATER_PRIVATE_KEY" ]; then
+            echo "MYGO_UPDATER_PRIVATE_KEY secret is not set" >&2
+            exit 1
+          fi
+          go tool mygo build -platform "${{ matrix.platform }}"
+      - name: Stage release files
+        shell: bash
+        run: |
+          shopt -s nullglob
+          mkdir -p dist
+          case "${{ matrix.name }}" in
+            macOS)
+              cp build/darwin-universal/*.dmg \
+                 build/darwin-universal/*.tar.gz \
+                 build/darwin-universal/*.delta \
+                 build/darwin-universal/update-*.json \
+                 dist/
+              ;;
+            Linux)
+              cp build/linux-*/*.tar.gz \
+                 build/linux-*/*.deb \
+                 build/linux-*/*.rpm \
+                 build/linux-*/*.AppImage \
+                 build/linux-*/*.delta \
+                 build/linux-*/update-*.json \
+                 dist/
+              cp build/linux-amd64/install.sh dist/
+              ;;
+            Windows)
+              cp build/windows-*/*-setup-*.exe \
+                 build/windows-*/*.tar.gz \
+                 build/windows-*/*.delta \
+                 build/windows-*/update-*.json \
+                 dist/
+              cp build/windows-amd64/install.ps1 dist/
+              ;;
+          esac
+          manifests=(dist/update-*.json)
+          if [ ${#manifests[@]} -eq 0 ]; then
+            echo "No update manifests were generated for ${{ matrix.name }}" >&2
+            exit 1
+          fi
+          ls -la dist/
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.name }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          (
+            cd dist
+            LC_ALL=C find . -maxdepth 1 -type f ! -name 'update-*.json' ! -name 'SHA256SUMS' -printf '%P\n' \
+              | LC_ALL=C sort \
+              | xargs -r sha256sum
+          ) > SHA256SUMS
+          mv SHA256SUMS dist/SHA256SUMS
+          cat dist/SHA256SUMS
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          version="${GITHUB_REF_NAME#v}"
+          core="${version%%+*}"
+          pre_flag=()
+          if [[ "$core" == *-* ]]; then
+            pre_flag=(--prerelease)
+          fi
+
+          notes_args=(--generate-notes)
+          if [ -f CHANGELOG.md ]; then
+            awk -v ver="$version" '
+              /^[ ]{0,3}(`{3,}|~{3,})/ {
+                ch = substr($1, 1, 1)
+                len = length($1)
+                if (fence == "") { fence = ch; fwidth = len }
+                else if (fence == ch && len >= fwidth && $0 ~ /^[ ]{0,3}[`~]+[ ]*$/) { fence = ""; fwidth = 0 }
+              }
+              fence == "" && /^## / {
+                if (in_sec) exit
+                hdr = $2
+                sub(/^\[/, "", hdr); sub(/\].*$/, "", hdr); sub(/^v/, "", hdr)
+                if (hdr == ver) { in_sec = 1; next }
+              }
+              in_sec { lines[++n] = $0 }
+              END {
+                s = 1; while (s <= n && lines[s] ~ /^[[:space:]]*$/) s++
+                e = n; while (e >= s && lines[e] ~ /^[[:space:]]*$/) e--
+                for (i = s; i <= e; i++) print lines[i]
+              }
+            ' CHANGELOG.md > notes.md
+            if [ -s notes.md ]; then
+              notes_args=(--notes-file notes.md)
+            fi
+          fi
+
+          if ! gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --draft --verify-tag --title "$GITHUB_REF_NAME" "${notes_args[@]}" "${pre_flag[@]}"
+          fi
+
+          files=()
+          manifests=()
+          for f in dist/*; do
+            case "$(basename "$f")" in
+              update-*.json) manifests+=("$f") ;;
+              *) files+=("$f") ;;
+            esac
+          done
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${files[@]}"
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${manifests[@]}"
+
+          edit_notes=()
+          if [ -s notes.md ]; then
+            edit_notes=(--notes-file notes.md)
+          fi
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false "${edit_notes[@]}" "${pre_flag[@]}"

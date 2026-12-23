@@ -2,6 +2,31 @@
 
 A lightweight native code editor built with Go and [MyGo](https://github.com/egoist/mygo).
 
+## Install
+
+Install the latest release with the install script (verifies the release signature and sets up auto-updates):
+
+- **macOS & Linux**:
+  ```sh
+  curl -fsSL https://github.com/legibet/kancode/releases/latest/download/install.sh | sh
+  ```
+- **Windows (PowerShell)**:
+  ```powershell
+  irm https://github.com/legibet/kancode/releases/latest/download/install.ps1 | iex
+  ```
+
+Or download directly from [GitHub Releases](https://github.com/legibet/kancode/releases):
+
+- **macOS**: Open `kancode-<version>.dmg` and drag `KanCode.app` to Applications.
+- **Linux**: Install the `.deb` or `.rpm`, run the `.AppImage`, or install the `.tar.gz` with `install.sh`.
+- **Windows**: Run `kancode-setup-<version>-<arch>.exe`.
+
+Builds are unsigned. On macOS, if you installed from the `.dmg`, clear the quarantine attribute after copying the app to Applications:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/KanCode.app
+```
+
 ## Development
 
 Building and testing require Go 1.27+ and Git 2.36+. KanCode runs on macOS 26+, Windows, and Linux (GTK 4.14+ and WebKitGTK 6.0).

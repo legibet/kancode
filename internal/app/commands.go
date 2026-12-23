@@ -4,6 +4,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/keymap"
 )
@@ -124,6 +125,8 @@ func init() {
 			run: (*Window).openKeybindings},
 		&command{id: "workbench.action.files.openFileFolder", category: "File", title: "Open Folder…",
 			run: func(w *Window) { w.app.openFolder() }},
+		&command{id: "update.checkForUpdates", category: "Help", title: "Check for Updates…",
+			run: func(*Window) { updater.CheckForUpdates() }},
 	)
 }
 

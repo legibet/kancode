@@ -4,6 +4,7 @@ import (
 	"runtime"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/updater"
 	"github.com/legibet/kancode/internal/keymap"
 )
 
@@ -73,6 +74,7 @@ func (a *App) installMenu() {
 		// kan command's, as Zed has them.
 		{Role: mygo.RoleAppMenu, Submenu: []*mygo.MenuItem{
 			{Role: mygo.RoleAbout},
+			updater.MenuItem(),
 			sep(),
 			item("workbench.action.openSettingsJson", "Settings…"),
 			item("workbench.action.openGlobalKeybindings", "Keyboard Shortcuts…"),
@@ -141,6 +143,10 @@ func (a *App) installMenu() {
 	// Ctrl+W, which closes the editor first, as closing the window.
 	if runtime.GOOS == "darwin" {
 		menus = append(menus, &mygo.MenuItem{Role: mygo.RoleWindowMenu})
+	} else {
+		menus = append(menus, &mygo.MenuItem{Label: "Help", Submenu: []*mygo.MenuItem{
+			updater.MenuItem(),
+		}})
 	}
 	mygo.App.SetMenu(mygo.NewMenu(menus))
 }
