@@ -1,0 +1,55 @@
+version: "2"
+
+linters:
+  default: standard # errcheck, govet, ineffassign, staticcheck, unused
+  enable:
+    - depguard
+    - errorlint
+    - nilerr
+    - nolintlint
+
+  settings:
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+    staticcheck:
+      checks:
+        - "all"
+        - "-ST*"
+        - "-QF*"
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+    depguard:
+      rules:
+        pure-domain:
+          files:
+            - "!$test"
+            - "**/internal/{git,fileindex,fuzzy,jsonc,localhistory,search,settings,symbols}/**"
+          deny:
+            - pkg: "github.com/egoist/mygo"
+              desc: "pure domain packages must stay UI-free"
+        lower-ui-types-only:
+          files:
+            - "**/internal/{document,keymap}/**"
+          deny:
+            - pkg: "github.com/egoist/mygo$"
+              desc: "document and keymap must not depend on MyGo app/window runtime"
+            - pkg: "github.com/egoist/mygo/style"
+              desc: "styling belongs in internal/app or internal/preview"
+            - pkg: "github.com/egoist/mygo/plugins"
+              desc: "plugins belong in internal/app"
+
+  exclusions:
+    presets:
+      - std-error-handling
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+
+formatters:
+  enable:
+    - gofmt

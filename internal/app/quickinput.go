@@ -1,0 +1,390 @@
+package app
+
+import (
+	"strings"
+
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+)
+
+// quickItem is a row of the quick input.
+type quickItem struct {
+	key     string
+	label   string
+	labelHL []span // matched ranges of label, in bytes
+	desc    string // muted text after the label, as a file's folder
+	descHL  []span
+	detail  string // at the row's end, as a key binding or a line
+	icon    *ui.SVG
+	pos     editor.Pos // where a symbol is, for modes that show it
+	accept  func()
+	// acceptAlt, if set, is what ⌘Return or a ⌘-click does instead, as
+	// opening a project in a new window.
+	acceptAlt func()
+}
+
+type span struct{ start, end int }
+
+// quickMode is what the quick input lists for a prefix of the query: files
+// for none, commands for ">", symbols for "@" and "#", a line for ":".
+type quickMode struct {
+	prefix      string
+	placeholder string
+	icon        *ui.SVG
+	// items lists the rows for the query without the prefix. It runs on
+	// the main thread and may return at once or post results later through
+	// done, which drops what an older query posts.
+	items func(query string, done func([]quickItem))
+	// preview runs as the chosen row changes, for modes that show where
+	// they would go. leave runs as the mode stops serving the input: as it
+	// closes, a row accepted or not, or as the text turns to another mode.
+	// The mode forgets what it held for the opening and, unless a row was
+	// accepted, puts back what it previewed.
+	preview func(it quickItem)
+	leave   func(accepted bool)
+	// start, if set, returns the row chosen as the rows for query come,
+	// rather than the first.
+	start func(query string, items []quickItem) int
+}
+
+// quickInput is the window's one quick input, serving every mode.
+type quickInput struct {
+	w     *Window
+	modes []*quickMode
+
+	open  *ui.Signal[bool]
+	text  *ui.Signal[string]
+	items *ui.Signal[[]quickItem]
+	sel   *ui.Signal[int]
+	query int // generation of the latest query, to drop stale results
+	shown int // generation of the query whose rows items holds
+	mode  *quickMode
+	fixed *quickMode // a mode picked for one use, whatever the text
+	back  func()     // gives the keyboard back to where it was
+	field ui.Element // the text field, while open
+	// acceptLater is set as Enter comes before the latest query's rows:
+	// the chosen row is accepted once they are in, as altLater says.
+	acceptLater bool
+	altLater    bool
+}
+
+func newQuickInput(w *Window) *quickInput {
+	return &quickInput{
+		w:     w,
+		open:  ui.NewSignal(false),
+		text:  ui.NewSignal(""),
+		items: ui.NewSignalFunc([]quickItem(nil), nil),
+		sel:   ui.NewSignal(0),
+	}
+}
+
+// show opens the input with text, as "" for files or ">" for commands.
+func (q *quickInput) show(text string) {
+	if !q.open.Peek() {
+		q.back = q.w.focusBack()
+	}
+	q.fixed = nil
+	q.text.Set(text)
+	q.open.Set(true)
+	q.update(text)
+}
+
+// pick opens the input in a mode of its own, as a list of branches to
+// choose from, whatever is typed.
+func (q *quickInput) pick(m *quickMode) {
+	q.close(false)
+	q.back = q.w.focusBack()
+	q.fixed = m
+	q.text.Set("")
+	q.open.Set(true)
+	q.update("")
+	// Picked as a row of another mode is accepted, the input closes and
+	// opens again in the same moment: its field stays, without the keys.
+	if q.field.Valid() {
+		q.field.Focus()
+	}
+}
+
+func (q *quickInput) close(accepted bool) {
+	if !q.open.Peek() {
+		return
+	}
+	if q.mode != nil && q.mode.leave != nil {
+		q.mode.leave(accepted)
+	}
+	q.open.Set(false)
+	q.query++
+	q.acceptLater = false
+	q.items.Set(nil)
+	q.mode = nil
+	q.fixed = nil
+	// What the input accepts may move the keyboard on, as to a file it
+	// opens.
+	q.back()
+}
+
+func (q *quickInput) modeOf(text string) (*quickMode, string) {
+	if q.fixed != nil {
+		return q.fixed, text
+	}
+	var fallback *quickMode
+	for _, m := range q.modes {
+		if m.prefix == "" {
+			fallback = m
+			continue
+		}
+		if strings.HasPrefix(text, m.prefix) {
+			return m, text[len(m.prefix):]
+		}
+	}
+	return fallback, text
+}
+
+// update lists the rows for text.
+func (q *quickInput) update(text string) {
+	m, query := q.modeOf(text)
+	if m == nil {
+		return
+	}
+	if q.mode != nil && q.mode != m && q.mode.leave != nil {
+		q.mode.leave(false)
+	}
+	q.mode = m
+	q.query++
+	// Enter waiting on the rows was for the query it was pressed on: the
+	// one typed since isn't what the user chose.
+	q.acceptLater = false
+	gen := q.query
+	m.items(strings.TrimSpace(query), func(items []quickItem) {
+		if gen != q.query {
+			return
+		}
+		q.items.Set(items)
+		sel := 0
+		if m.start != nil {
+			sel = min(max(m.start(strings.TrimSpace(query), items), 0), max(len(items)-1, 0))
+		}
+		q.sel.Set(sel)
+		q.shown = gen
+		q.previewSelected()
+		if q.acceptLater {
+			q.acceptLater = false
+			q.accept(q.altLater)
+		}
+	})
+}
+
+func (q *quickInput) previewSelected() {
+	items, i := q.items.Peek(), q.sel.Peek()
+	if q.mode != nil && q.mode.preview != nil && i >= 0 && i < len(items) {
+		q.mode.preview(items[i])
+	}
+}
+
+func (q *quickInput) move(d int) {
+	n := len(q.items.Peek())
+	if n == 0 {
+		return
+	}
+	q.sel.Set(min(max(q.sel.Peek()+d, 0), n-1))
+	q.previewSelected()
+}
+
+// accept accepts the chosen row, as Enter does, or ⌘Enter with alt: of
+// the latest query's rows, once they are in. The rows shown until then
+// are an older query's, as those of "name" for "name:12" or "name@sym"
+// typed fast.
+func (q *quickInput) accept(alt bool) {
+	if q.shown != q.query {
+		q.acceptLater, q.altLater = true, alt
+		return
+	}
+	q.acceptRow(q.sel.Peek(), alt)
+}
+
+// acceptRow accepts the row at i of those shown, as a click does, or a
+// ⌘-click with alt.
+func (q *quickInput) acceptRow(i int, alt bool) {
+	items := q.items.Peek()
+	if i < 0 || i >= len(items) {
+		return
+	}
+	// A row with nothing to do, as a hint, closes the input as Escape
+	// does, which puts back what the mode previewed and forgets it.
+	it := items[i]
+	accept := it.accept
+	if alt && it.acceptAlt != nil {
+		accept = it.acceptAlt
+	}
+	q.close(accept != nil)
+	if accept != nil {
+		accept()
+	}
+}
+
+var (
+	quickPanel = s.Of(s.Position(s.Absolute), s.Top(56), s.Width(560), s.MaxHeight(440), s.Radius(12),
+		s.Background(s.Palette.Background), s.BorderWidth(1), s.BorderColor(s.Palette.Border),
+		s.Shadow(s.BoxShadow{Y: 12, Blur: 32, Color: s.RGBA(0, 0, 0, 0.18)}, s.BoxShadow{Y: 1, Blur: 3, Color: s.RGBA(0, 0, 0, 0.08)}),
+		s.Overflow(s.Clip))
+	quickInputRow = s.Of(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(10), s.Height(44), s.Padding(0, 14),
+		s.NoShrink(true), hairlineBottom)
+	quickField   = s.Of(s.Grow(1), s.FontSize(14), s.Background(s.Transparent), s.BorderWidth(0), s.Padding(0))
+	quickRowLook = s.Of(rowLook, s.Radius(7))
+	quickRow     = s.Of(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Height(32), s.Padding(0, 10), label)
+	quickMatch   = s.Of(s.FontWeight(s.Semibold), s.TextColor(s.Palette.Accent))
+	keycap       = s.Of(s.FontSize(11), muted, s.FontFeatures("tnum"), noWrap)
+)
+
+// view makes the quick input's overlay, shown while it is open.
+func (q *quickInput) view() {
+	c := ui.Current()
+	ui.Show(q.open, func() {
+		ui.Overlay(func() {
+			ui.Column().Style(quickPanel, s.Dynamic(func() s.Attr {
+				ww := c.Size().Get().Width
+				wd := min(560, ww-48)
+				return s.Of(s.Width(wd), s.Left((ww-wd)/2))
+			})).
+				OnPressOutside(func() { q.close(false) }).
+				OverlayShortcut(0, ui.KeyEscape, func() { q.close(false) }).
+				Children(func() {
+					ui.Row().Style(quickInputRow).Children(func() {
+						ui.Dynamic(func() {
+							m, _ := q.modeOf(q.text.Get())
+							if m != nil && m.icon != nil {
+								ui.Icon(m.icon).Style(iconSize, muted)
+							}
+						})
+						in := ui.TextInputBase(q.text).Placeholder(func() string {
+							if m, _ := q.modeOf(q.text.Get()); m != nil {
+								return m.placeholder
+							}
+							return ""
+						})
+						in.Style(quickField).Label("Quick Input").Ref(&q.field)
+						// Assistive technology sees a combo box whose rows are a
+						// list box below it, as ARIA's combobox pattern and
+						// MyGo's ComboboxBase: the keys stay in the field, and the
+						// row they choose is read as its active descendant.
+						in.AutoComplete(ui.AutoCompleteList)
+						in.Role(ui.RoleComboBox).Expanded(func() bool { return len(q.items.Get()) > 0 })
+						in.OnChange(func() { q.update(q.text.Peek()) })
+						in.OnSubmit(func() { q.accept(false) })
+						in.OnKey(func(ev ui.KeyEvent) bool {
+							if ev.Key == ui.KeyEnter && ev.Mods == ui.Cmd {
+								q.accept(true)
+								return true
+							}
+							switch ev.Key {
+							case ui.KeyDown:
+								q.move(1)
+							case ui.KeyUp:
+								q.move(-1)
+							case ui.KeyPageDown:
+								q.move(10)
+							case ui.KeyPageUp:
+								q.move(-10)
+							default:
+								// The input is a layer outside the window's root, whose
+								// dispatcher never sees its keys: it gets them here,
+								// before the field, which would take ⌃N as a caret move.
+								// Keys bound to editing commands go on to the field.
+								return q.w.onKey(ev)
+							}
+							return true
+						})
+						in.Focus()
+					})
+					q.list()
+				})
+		})
+	})
+}
+
+func (q *quickInput) list() {
+	selected := ui.NewSelector(q.sel)
+	ui.Show(func() bool { return len(q.items.Get()) > 0 }, func() {
+		l := ui.List(q.items, func(it quickItem) string { return it.key }, func(it quickItem, r ui.ListRow) {
+			// The row chosen is the keys': the pointer only shows where it is,
+			// and choosing previews in some modes, as in VS Code. An option
+			// Checked is the one selected, for assistive technology too.
+			row := r.Element()
+			chosen := func() bool { return selected.Is(r.Index()) }
+			row.Role(ui.RoleOption).Checked(chosen).OnClick(func() {
+				// The row clicked is the one accepted, whether or not the
+				// latest query's rows are in.
+				q.acceptRow(r.Index(), ui.Current().Modifiers() == ui.Cmd)
+			})
+			ui.Effect(func() {
+				if chosen() {
+					q.field.ActiveDescendant(row)
+				}
+			})
+			ui.Row().Style(quickRow).Children(func() {
+				if it.icon != nil {
+					ui.Icon(it.icon).Style(smallIconSize, muted)
+				}
+				ui.RichText(func() {
+					ui.Spans(highlight(it.label, it.labelHL, s.Attr{}))
+					if it.desc != "" {
+						ui.Spans(highlight("  "+it.desc, shift(it.descHL, 2), s.Of(small, muted)))
+					}
+				}).Style(ellipsis, s.Grow(1))
+				if it.detail != "" {
+					ui.Text(it.detail).Style(keycap)
+				}
+			})
+		}).RowHeight(32)
+		l.Role(ui.RoleListBox).RowStyle(quickRowLook).Style(s.MaxHeight(392), s.Padding(6))
+		q.field.Controls(l.Element)
+		// Keep the chosen row in view as the keys move it, scrolling no
+		// further than that.
+		ui.Watch(q.sel.Get, func(i, _ int) { l.ScrollTo(i, 0) })
+	}, func() {
+		ui.Show(func() bool { return q.text.Get() != "" }, func() {
+			ui.Text("No results").Style(small, muted, s.Padding(12, 16))
+		})
+	})
+}
+
+// highlight splits text into spans with the ranges in hl marked.
+func highlight(text string, hl []span, base s.Attr) []ui.Span {
+	var out []ui.Span
+	at := 0
+	for _, h := range hl {
+		if h.start < at || h.end > len(text) || h.start >= h.end {
+			continue
+		}
+		if h.start > at {
+			out = append(out, ui.Span{Text: text[at:h.start], Style: base})
+		}
+		out = append(out, ui.Span{Text: text[h.start:h.end], Style: s.Of(base, quickMatch)})
+		at = h.end
+	}
+	if at < len(text) {
+		out = append(out, ui.Span{Text: text[at:], Style: base})
+	}
+	return out
+}
+
+func shift(hl []span, by int) []span {
+	out := make([]span, len(hl))
+	for i, h := range hl {
+		out[i] = span{h.start + by, h.end + by}
+	}
+	return out
+}
+
+func init() {
+	open := func(w *Window) bool { return w.quick.open.Peek() }
+	register(
+		&command{id: "workbench.action.quickOpenSelectNext", title: "Select Next in Quick Open", hidden: true, enabled: open,
+			run: func(w *Window) { w.quick.move(1) }},
+		&command{id: "workbench.action.quickOpenSelectPrevious", title: "Select Previous in Quick Open", hidden: true, enabled: open,
+			run: func(w *Window) { w.quick.move(-1) }},
+		&command{id: "workbench.action.closeQuickOpen", title: "Close Quick Open", hidden: true, enabled: open,
+			run: func(w *Window) { w.quick.close(false) }},
+	)
+}

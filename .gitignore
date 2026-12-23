@@ -1,0 +1,7 @@
+/build/
+/dist/
+/.mygo/
+*.test
+*.prof
+/kancode
+/.claude/worktrees/

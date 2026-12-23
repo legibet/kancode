@@ -1,0 +1,446 @@
+package keymap
+
+import (
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+)
+
+// editorCommands are the VS Code command IDs that a code editor's own
+// commands carry out. The first ID of a command is the one EditorCommandID
+// returns. A few differ from VS Code in detail: cursorLineStart stops at
+// the indentation first, as cursorHome does; actions.findWithSelection
+// fills in the query without opening the find bar;
+// editor.action.insertCursorAtEndOfEachLineSelected leaves each line's
+// part of the selection selected, where VS Code leaves a caret at its end.
+var editorCommands = []struct {
+	id  string
+	cmd editor.Command
+}{
+	{"cursorLeft", editor.MoveLeft},
+	{"cursorRight", editor.MoveRight},
+	{"cursorUp", editor.MoveUp},
+	{"cursorDown", editor.MoveDown},
+	{"cursorWordLeft", editor.MoveWordLeft},
+	{"cursorWordEndRight", editor.MoveWordRight},
+	{"cursorWordPartLeft", editor.MoveSubwordLeft},
+	{"cursorWordPartRight", editor.MoveSubwordRight},
+	{"cursorHome", editor.MoveLineStart},
+	{"cursorLineStart", editor.MoveLineStart},
+	{"cursorEnd", editor.MoveLineEnd},
+	{"cursorLineEnd", editor.MoveLineEnd},
+	{"cursorTop", editor.MoveDocStart},
+	{"cursorBottom", editor.MoveDocEnd},
+	{"cursorPageUp", editor.MovePageUp},
+	{"cursorPageDown", editor.MovePageDown},
+	{"editor.action.jumpToBracket", editor.MoveToBracket},
+	{"cursorLeftSelect", editor.SelectLeft},
+	{"cursorRightSelect", editor.SelectRight},
+	{"cursorUpSelect", editor.SelectUp},
+	{"cursorDownSelect", editor.SelectDown},
+	{"cursorWordLeftSelect", editor.SelectWordLeft},
+	{"cursorWordEndRightSelect", editor.SelectWordRight},
+	{"cursorWordPartLeftSelect", editor.SelectSubwordLeft},
+	{"cursorWordPartRightSelect", editor.SelectSubwordRight},
+	{"cursorHomeSelect", editor.SelectLineStart},
+	{"cursorLineStartSelect", editor.SelectLineStart},
+	{"cursorEndSelect", editor.SelectLineEnd},
+	{"cursorLineEndSelect", editor.SelectLineEnd},
+	{"cursorTopSelect", editor.SelectDocStart},
+	{"cursorBottomSelect", editor.SelectDocEnd},
+	{"cursorPageUpSelect", editor.SelectPageUp},
+	{"cursorPageDownSelect", editor.SelectPageDown},
+	{"editor.action.selectToBracket", editor.SelectToBracket},
+	{"editor.action.selectAll", editor.SelectAll},
+	{"expandLineSelection", editor.SelectLine},
+	{"editor.action.addSelectionToNextFindMatch", editor.SelectNext},
+	{"editor.action.addSelectionToPreviousFindMatch", editor.SelectPrevious},
+	{"editor.action.selectHighlights", editor.SelectAllMatches},
+	{"editor.action.changeAll", editor.SelectAllMatches},
+	{"editor.action.insertCursorAbove", editor.AddCursorAbove},
+	{"editor.action.insertCursorBelow", editor.AddCursorBelow},
+	{"editor.action.smartSelect.expand", editor.SelectLarger},
+	{"editor.action.smartSelect.shrink", editor.SelectSmaller},
+	{"cursorUndo", editor.UndoSelection},
+	{"cursorRedo", editor.RedoSelection},
+	{"editor.action.insertCursorAtEndOfEachLineSelected", editor.SplitSelectionIntoLines},
+	// The editor's Cancel does what each of VS Code's Escape commands does,
+	// whichever applies.
+	{"cancelSelection", editor.Cancel},
+	{"removeSecondaryCursors", editor.Cancel},
+	{"closeFindWidget", editor.Cancel},
+	{"undo", editor.Undo},
+	{"redo", editor.Redo},
+	{"editor.action.clipboardCutAction", editor.Cut},
+	{"editor.action.clipboardCopyAction", editor.Copy},
+	{"editor.action.clipboardPasteAction", editor.Paste},
+	{"deleteLeft", editor.Backspace},
+	{"deleteRight", editor.Delete},
+	{"deleteWordLeft", editor.DeleteWordLeft},
+	{"deleteWordRight", editor.DeleteWordRight},
+	{"deleteWordPartLeft", editor.DeleteSubwordLeft},
+	{"deleteWordPartRight", editor.DeleteSubwordRight},
+	{"deleteAllLeft", editor.DeleteToLineStart},
+	{"deleteAllRight", editor.DeleteToLineEnd},
+	{"editor.action.deleteLines", editor.DeleteLine},
+	{"editor.action.insertLineBefore", editor.NewlineAbove},
+	{"editor.action.insertLineAfter", editor.NewlineBelow},
+	{"editor.action.moveLinesUpAction", editor.MoveLinesUp},
+	{"editor.action.moveLinesDownAction", editor.MoveLinesDown},
+	{"editor.action.copyLinesUpAction", editor.DuplicateLinesUp},
+	{"editor.action.copyLinesDownAction", editor.DuplicateLinesDown},
+	{"editor.action.duplicateSelection", editor.DuplicateSelection},
+	{"editor.action.joinLines", editor.JoinLines},
+	{"editor.action.transposeLetters", editor.Transpose},
+	{"editor.action.indentLines", editor.Indent},
+	{"editor.action.outdentLines", editor.Outdent},
+	{"tab", editor.Tab},
+	{"outdent", editor.Backtab},
+	{"editor.action.commentLine", editor.ToggleComment},
+	{"editor.action.blockComment", editor.ToggleBlockComment},
+	{"editor.action.sortLinesAscending", editor.SortLines},
+	{"editor.action.reverseLines", editor.ReverseLines},
+	{"editor.action.removeDuplicateLines", editor.UniqueLines},
+	{"editor.action.transformToUppercase", editor.Uppercase},
+	{"editor.action.transformToLowercase", editor.Lowercase},
+	{"editor.action.transformToTitlecase", editor.TitleCase},
+	{"editor.action.transformToSnakecase", editor.SnakeCase},
+	{"editor.action.transformToKebabcase", editor.KebabCase},
+	{"editor.action.transformToCamelcase", editor.CamelCase},
+	{"editor.action.transformToPascalcase", editor.PascalCase},
+	{"editor.action.trimTrailingWhitespace", editor.TrimTrailingWhitespace},
+	{"editor.fold", editor.Fold},
+	{"editor.unfold", editor.Unfold},
+	{"editor.toggleFold", editor.ToggleFold},
+	{"editor.foldAll", editor.FoldAll},
+	{"editor.unfoldAll", editor.UnfoldAll},
+	{"editor.foldRecursively", editor.FoldRecursive},
+	{"editor.unfoldRecursively", editor.UnfoldRecursive},
+	{"editor.createFoldingRangeFromSelection", editor.FoldSelection},
+	{"editor.foldLevel1", editor.FoldLevel1},
+	{"editor.foldLevel2", editor.FoldLevel2},
+	{"editor.foldLevel3", editor.FoldLevel3},
+	{"editor.foldLevel4", editor.FoldLevel4},
+	{"editor.foldLevel5", editor.FoldLevel5},
+	{"editor.foldLevel6", editor.FoldLevel6},
+	{"editor.foldLevel7", editor.FoldLevel7},
+	{"actions.find", editor.Find},
+	{"editor.action.startFindReplaceAction", editor.FindReplace},
+	{"editor.action.nextMatchFindAction", editor.FindNext},
+	{"editor.action.previousMatchFindAction", editor.FindPrevious},
+	{"actions.findWithSelection", editor.UseSelectionForFind},
+	{"toggleFindInSelection", editor.FindInSelection},
+	{"scrollLineUp", editor.ScrollLineUp},
+	{"scrollLineDown", editor.ScrollLineDown},
+	{"editor.action.revealDefinition", editor.GoToDefinition},
+	{"editor.action.triggerSuggest", editor.ShowCompletions},
+	{"editor.action.showHover", editor.ShowHover},
+	{"workbench.action.editor.nextChange", editor.NextHunk},
+	{"workbench.action.editor.previousChange", editor.PreviousHunk},
+	{"workbench.action.compareEditor.nextChange", editor.NextHunk},
+	{"workbench.action.compareEditor.previousChange", editor.PreviousHunk},
+	// Not editor.action.toggleWordWrap: the app runs it on the tab, whose
+	// wrap is the app's (settings.json's default, both sides of a diff).
+}
+
+// typingKeys are keys VS Code leaves to typing rather than binding to a
+// command, which the editor keeps.
+var typingKeys = map[Stroke]editor.Command{
+	{Key: ui.KeyEnter}:                 editor.Newline,
+	{Mods: ui.Shift, Key: ui.KeyEnter}: editor.Newline,
+}
+
+// defaultBindings are VS Code's macOS default bindings of the commands
+// KanCode has, from VS Code 1.149's "Default Keyboard Shortcuts (JSON)".
+// Their order is VS Code's precedence, the later winning: the editor's
+// commands first, then the workbench's, then the Markdown extension's.
+// `when` clauses keep VS Code's where KanCode has its context keys; parts
+// that read state KanCode does not track, as foldingEnabled or a
+// language feature's provider, are left out, and bindings that need a
+// capability KanCode does not have, as completions or Settings (⌘,), are
+// left out whole.
+var defaultBindings = []defaultBinding{
+	// Moving the carets.
+	{"left", "cursorLeft", "textInputFocus"},
+	{"ctrl+b", "cursorLeft", "textInputFocus"},
+	{"right", "cursorRight", "textInputFocus"},
+	{"ctrl+f", "cursorRight", "textInputFocus"},
+	{"up", "cursorUp", "textInputFocus"},
+	{"ctrl+p", "cursorUp", "textInputFocus"},
+	{"down", "cursorDown", "textInputFocus"},
+	{"ctrl+n", "cursorDown", "textInputFocus"},
+	{"alt+left", "cursorWordLeft", "textInputFocus"},
+	{"alt+right", "cursorWordEndRight", "textInputFocus"},
+	{"ctrl+alt+left", "cursorWordPartLeft", "textInputFocus"},
+	{"ctrl+alt+right", "cursorWordPartRight", "textInputFocus"},
+	{"home", "cursorHome", "textInputFocus"},
+	{"cmd+left", "cursorHome", "textInputFocus"},
+	{"ctrl+a", "cursorLineStart", "textInputFocus"},
+	{"end", "cursorEnd", "textInputFocus"},
+	{"cmd+right", "cursorEnd", "textInputFocus"},
+	{"ctrl+e", "cursorLineEnd", "textInputFocus"},
+	{"cmd+up", "cursorTop", "textInputFocus"},
+	{"cmd+down", "cursorBottom", "textInputFocus"},
+	{"pageup", "cursorPageUp", "textInputFocus"},
+	{"pagedown", "cursorPageDown", "textInputFocus"},
+	{"shift+cmd+\\", "editor.action.jumpToBracket", "editorTextFocus"},
+	// Extending the selections.
+	{"shift+left", "cursorLeftSelect", "textInputFocus"},
+	{"shift+right", "cursorRightSelect", "textInputFocus"},
+	{"shift+up", "cursorUpSelect", "textInputFocus"},
+	{"shift+down", "cursorDownSelect", "textInputFocus"},
+	{"shift+alt+left", "cursorWordLeftSelect", "textInputFocus"},
+	{"shift+alt+right", "cursorWordEndRightSelect", "textInputFocus"},
+	{"ctrl+shift+alt+left", "cursorWordPartLeftSelect", "textInputFocus"},
+	{"ctrl+shift+alt+right", "cursorWordPartRightSelect", "textInputFocus"},
+	{"shift+home", "cursorHomeSelect", "textInputFocus"},
+	{"shift+cmd+left", "cursorHomeSelect", "textInputFocus"},
+	{"ctrl+shift+a", "cursorLineStartSelect", "textInputFocus"},
+	{"shift+end", "cursorEndSelect", "textInputFocus"},
+	{"shift+cmd+right", "cursorEndSelect", "textInputFocus"},
+	{"ctrl+shift+e", "cursorLineEndSelect", "textInputFocus"},
+	{"shift+cmd+up", "cursorTopSelect", "textInputFocus"},
+	{"shift+cmd+down", "cursorBottomSelect", "textInputFocus"},
+	{"shift+pageup", "cursorPageUpSelect", "textInputFocus"},
+	{"shift+pagedown", "cursorPageDownSelect", "textInputFocus"},
+	// Selections.
+	{"cmd+a", "editor.action.selectAll", ""},
+	{"cmd+l", "expandLineSelection", "textInputFocus"},
+	{"cmd+d", "editor.action.addSelectionToNextFindMatch", "editorFocus"},
+	{"shift+cmd+l", "editor.action.selectHighlights", "editorFocus"},
+	{"cmd+f2", "editor.action.changeAll", "editorTextFocus && !editorReadonly"},
+	{"alt+cmd+up", "editor.action.insertCursorAbove", "editorTextFocus"},
+	{"alt+cmd+down", "editor.action.insertCursorBelow", "editorTextFocus"},
+	{"shift+alt+i", "editor.action.insertCursorAtEndOfEachLineSelected", "editorTextFocus"},
+	{"ctrl+shift+right", "editor.action.smartSelect.expand", "editorTextFocus"},
+	{"ctrl+shift+cmd+right", "editor.action.smartSelect.expand", "editorTextFocus"},
+	{"ctrl+shift+left", "editor.action.smartSelect.shrink", "editorTextFocus"},
+	{"ctrl+shift+cmd+left", "editor.action.smartSelect.shrink", "editorTextFocus"},
+	{"cmd+u", "cursorUndo", "textInputFocus"},
+	// VS Code binds Escape to a command for each thing it cancels, each
+	// with a context key KanCode does not track; the editor's Cancel
+	// takes them all.
+	{"escape", "cancelSelection", "editorFocus"},
+	{"shift+escape", "cancelSelection", "editorFocus"},
+	// Editing.
+	{"cmd+z", "undo", ""},
+	{"shift+cmd+z", "redo", ""},
+	{"cmd+x", "editor.action.clipboardCutAction", ""},
+	{"cmd+c", "editor.action.clipboardCopyAction", ""},
+	{"cmd+v", "editor.action.clipboardPasteAction", ""},
+	{"backspace", "deleteLeft", "textInputFocus"},
+	{"shift+backspace", "deleteLeft", "textInputFocus"},
+	{"ctrl+backspace", "deleteLeft", "textInputFocus"},
+	{"ctrl+h", "deleteLeft", "textInputFocus"},
+	{"delete", "deleteRight", "textInputFocus"},
+	{"ctrl+delete", "deleteRight", "textInputFocus"},
+	{"ctrl+d", "deleteRight", "textInputFocus"},
+	{"alt+backspace", "deleteWordLeft", "textInputFocus && !editorReadonly"},
+	{"alt+delete", "deleteWordRight", "textInputFocus && !editorReadonly"},
+	{"ctrl+alt+backspace", "deleteWordPartLeft", "textInputFocus && !editorReadonly"},
+	{"ctrl+alt+delete", "deleteWordPartRight", "textInputFocus && !editorReadonly"},
+	{"cmd+backspace", "deleteAllLeft", "textInputFocus && !editorReadonly"},
+	{"cmd+delete", "deleteAllRight", "textInputFocus && !editorReadonly"},
+	{"ctrl+k", "deleteAllRight", "textInputFocus && !editorReadonly"},
+	{"shift+cmd+k", "editor.action.deleteLines", "textInputFocus && !editorReadonly"},
+	{"cmd+enter", "editor.action.insertLineAfter", "editorTextFocus && !editorReadonly"},
+	{"shift+cmd+enter", "editor.action.insertLineBefore", "editorTextFocus && !editorReadonly"},
+	{"alt+up", "editor.action.moveLinesUpAction", "editorTextFocus && !editorReadonly"},
+	{"alt+down", "editor.action.moveLinesDownAction", "editorTextFocus && !editorReadonly"},
+	{"shift+alt+up", "editor.action.copyLinesUpAction", "editorTextFocus && !editorReadonly"},
+	{"shift+alt+down", "editor.action.copyLinesDownAction", "editorTextFocus && !editorReadonly"},
+	{"ctrl+j", "editor.action.joinLines", "editorTextFocus && !editorReadonly"},
+	{"ctrl+t", "editor.action.transposeLetters", "textInputFocus && !editorReadonly"},
+	{"cmd+]", "editor.action.indentLines", "editorTextFocus && !editorReadonly"},
+	{"cmd+[", "editor.action.outdentLines", "editorTextFocus && !editorReadonly"},
+	{"tab", "tab", "editorTextFocus && !editorReadonly"},
+	{"shift+tab", "outdent", "editorTextFocus && !editorReadonly"},
+	{"cmd+/", "editor.action.commentLine", "editorTextFocus && !editorReadonly"},
+	{"shift+alt+a", "editor.action.blockComment", "editorTextFocus && !editorReadonly"},
+	{"cmd+k cmd+x", "editor.action.trimTrailingWhitespace", "editorTextFocus && !editorReadonly"},
+	// Folding.
+	{"alt+cmd+[", "editor.fold", "editorTextFocus"},
+	{"alt+cmd+]", "editor.unfold", "editorTextFocus"},
+	{"cmd+k cmd+l", "editor.toggleFold", "editorTextFocus"},
+	{"cmd+k cmd+0", "editor.foldAll", "editorTextFocus"},
+	{"cmd+k cmd+j", "editor.unfoldAll", "editorTextFocus"},
+	{"cmd+k cmd+[", "editor.foldRecursively", "editorTextFocus"},
+	{"cmd+k cmd+]", "editor.unfoldRecursively", "editorTextFocus"},
+	{"cmd+k cmd+,", "editor.createFoldingRangeFromSelection", "editorTextFocus"},
+	{"cmd+k cmd+1", "editor.foldLevel1", "editorTextFocus"},
+	{"cmd+k cmd+2", "editor.foldLevel2", "editorTextFocus"},
+	{"cmd+k cmd+3", "editor.foldLevel3", "editorTextFocus"},
+	{"cmd+k cmd+4", "editor.foldLevel4", "editorTextFocus"},
+	{"cmd+k cmd+5", "editor.foldLevel5", "editorTextFocus"},
+	{"cmd+k cmd+6", "editor.foldLevel6", "editorTextFocus"},
+	{"cmd+k cmd+7", "editor.foldLevel7", "editorTextFocus"},
+	// Finding in the editor.
+	{"cmd+f", "actions.find", "editorFocus"},
+	{"alt+cmd+f", "editor.action.startFindReplaceAction", "editorFocus"},
+	{"cmd+g", "editor.action.nextMatchFindAction", "editorFocus"},
+	{"f3", "editor.action.nextMatchFindAction", "editorFocus"},
+	{"shift+cmd+g", "editor.action.previousMatchFindAction", "editorFocus"},
+	{"shift+f3", "editor.action.previousMatchFindAction", "editorFocus"},
+	{"cmd+e", "actions.findWithSelection", ""},
+	{"alt+cmd+l", "toggleFindInSelection", "editorFocus"},
+	// Going places, changes, the view.
+	{"ctrl+pageup", "scrollLineUp", "textInputFocus"},
+	{"ctrl+pagedown", "scrollLineDown", "textInputFocus"},
+	{"f12", "editor.action.revealDefinition", "editorTextFocus"},
+	{"cmd+k cmd+i", "editor.action.showHover", "editorTextFocus"},
+	{"alt+f5", "workbench.action.editor.nextChange", "editorTextFocus && !isInDiffEditor"},
+	{"shift+alt+f5", "workbench.action.editor.previousChange", "editorTextFocus && !isInDiffEditor"},
+	{"alt+f5", "workbench.action.compareEditor.nextChange", "isInDiffEditor"},
+	{"shift+alt+f5", "workbench.action.compareEditor.previousChange", "isInDiffEditor"},
+	{"alt+z", "editor.action.toggleWordWrap", ""},
+
+	// The quick input.
+	{"cmd+p", "workbench.action.quickOpen", ""},
+	{"f1", "workbench.action.showCommands", ""},
+	{"shift+cmd+p", "workbench.action.showCommands", ""},
+	{"shift+cmd+o", "workbench.action.gotoSymbol", ""},
+	{"cmd+t", "workbench.action.showAllSymbols", ""},
+	{"ctrl+g", "workbench.action.gotoLine", ""},
+	{"ctrl+n", "workbench.action.quickOpenSelectNext", "inQuickOpen"},
+	{"ctrl+p", "workbench.action.quickOpenSelectPrevious", "inQuickOpen"},
+	{"escape", "workbench.action.closeQuickOpen", "inQuickOpen"},
+	// The side bar and the panel.
+	{"shift+cmd+e", "workbench.view.explorer", ""},
+	{"shift+cmd+f", "workbench.action.findInFiles", ""},
+	{"shift+cmd+h", "workbench.action.replaceInFiles", ""},
+	{"ctrl+shift+g", "workbench.view.scm", ""},
+	{"cmd+b", "workbench.action.toggleSidebarVisibility", ""},
+	{"cmd+0", "workbench.action.focusSideBar", ""},
+	{"cmd+j", "workbench.action.togglePanel", ""},
+	// Files.
+	{"cmd+n", "workbench.action.files.newUntitledFile", ""},
+	{"cmd+o", "workbench.action.files.openFileFolder", ""},
+	{"ctrl+r", "workbench.action.openRecent", ""},
+	{"shift+cmd+n", "workbench.action.newWindow", ""},
+	{"cmd+s", "workbench.action.files.save", ""},
+	{"shift+cmd+s", "workbench.action.files.saveAs", ""},
+	{"alt+cmd+s", "saveAll", ""},
+	// Editors and editor groups.
+	{"cmd+w", "workbench.action.closeActiveEditor", ""},
+	{"cmd+w", "workbench.action.closeGroup", "activeEditorGroupEmpty && multipleEditorGroups"},
+	{"alt+cmd+t", "workbench.action.closeOtherEditors", ""},
+	{"cmd+k w", "workbench.action.closeEditorsInGroup", ""},
+	{"cmd+k cmd+w", "workbench.action.closeAllEditors", ""},
+	{"shift+cmd+t", "workbench.action.reopenClosedEditor", ""},
+	{"cmd+k enter", "workbench.action.keepEditor", ""},
+	{"cmd+\\", "workbench.action.splitEditor", ""},
+	{"cmd+1", "workbench.action.focusFirstEditorGroup", ""},
+	{"cmd+2", "workbench.action.focusSecondEditorGroup", ""},
+	{"cmd+3", "workbench.action.focusThirdEditorGroup", ""},
+	{"cmd+4", "workbench.action.focusFourthEditorGroup", ""},
+	{"cmd+5", "workbench.action.focusFifthEditorGroup", ""},
+	{"cmd+6", "workbench.action.focusSixthEditorGroup", ""},
+	{"cmd+7", "workbench.action.focusSeventhEditorGroup", ""},
+	{"cmd+8", "workbench.action.focusEighthEditorGroup", ""},
+	{"alt+cmd+right", "workbench.action.nextEditor", ""},
+	{"shift+cmd+]", "workbench.action.nextEditor", ""},
+	{"alt+cmd+left", "workbench.action.previousEditor", ""},
+	{"shift+cmd+[", "workbench.action.previousEditor", ""},
+	{"ctrl+1", "workbench.action.openEditorAtIndex1", ""},
+	{"ctrl+2", "workbench.action.openEditorAtIndex2", ""},
+	{"ctrl+3", "workbench.action.openEditorAtIndex3", ""},
+	{"ctrl+4", "workbench.action.openEditorAtIndex4", ""},
+	{"ctrl+5", "workbench.action.openEditorAtIndex5", ""},
+	{"ctrl+6", "workbench.action.openEditorAtIndex6", ""},
+	{"ctrl+7", "workbench.action.openEditorAtIndex7", ""},
+	{"ctrl+8", "workbench.action.openEditorAtIndex8", ""},
+	{"ctrl+9", "workbench.action.openEditorAtIndex9", ""},
+	{"ctrl+0", "workbench.action.lastEditorInGroup", ""},
+	{"cmd+9", "workbench.action.lastEditorInGroup", ""},
+	// The keys shown are the last ones.
+	{"browserback", "workbench.action.navigateBack", ""},
+	{"ctrl+-", "workbench.action.navigateBack", ""},
+	{"browserforward", "workbench.action.navigateForward", ""},
+	{"ctrl+shift+-", "workbench.action.navigateForward", ""},
+	// The window.
+	// The last binding is the one menus and the palette show.
+	{"cmd+w", "workbench.action.closeWindow", "!editorIsOpen && !multipleEditorGroups"},
+	{"shift+cmd+w", "workbench.action.closeWindow", ""},
+	{"cmd+k cmd+s", "workbench.action.openGlobalKeybindings", ""},
+	// VS Code's Settings, whose editor KanCode doesn't have.
+	{"cmd+,", "workbench.action.openSettingsJson", ""},
+	// VS Code's zoom of the window's content; KanCode zooms the code alone.
+	{"cmd+=", "editor.action.fontZoomIn", ""},
+	{"shift+cmd+=", "editor.action.fontZoomIn", ""},
+	{"cmd+-", "editor.action.fontZoomOut", ""},
+	{"cmd+numpad0", "editor.action.fontZoomReset", ""},
+	// The file tree.
+	{"enter", "renameFile", "filesExplorerFocus && !inputFocus"},
+	{"cmd+down", "explorer.openAndPassFocus", "filesExplorerFocus && !inputFocus"},
+	{"cmd+backspace", "moveFileToTrash", "filesExplorerFocus && !inputFocus"},
+	{"delete", "moveFileToTrash", "filesExplorerFocus && !inputFocus"},
+	{"alt+cmd+c", "copyFilePath", "!editorFocus"},
+	{"cmd+k alt+cmd+c", "copyFilePath", "editorFocus"},
+	{"shift+alt+cmd+c", "copyRelativeFilePath", "!editorFocus"},
+	{"cmd+k shift+alt+cmd+c", "copyRelativeFilePath", "editorFocus"},
+	{"alt+cmd+r", "revealFileInOS", "!editorFocus"},
+	{"cmd+k r", "workbench.action.files.revealActiveFileInWindows", ""},
+	// Git.
+	{"cmd+k alt+cmd+s", "git.stageSelectedRanges", "editorTextFocus"},
+	{"cmd+k cmd+n", "git.unstageSelectedRanges", "editorTextFocus && isInDiffEditor"},
+	{"cmd+k cmd+r", "git.revertSelectedRanges", "editorTextFocus"},
+	// The terminal.
+	{"ctrl+`", "workbench.action.terminal.toggleTerminal", ""},
+	{"ctrl+shift+`", "workbench.action.terminal.new", ""},
+	{"cmd+k", "workbench.action.terminal.clear", "terminalFocus"},
+
+	// Markdown.
+	{"shift+cmd+v", "markdown.togglePreview", "markdownPreviewFocus || editorFocus && resourceLangId == markdown"},
+	{"cmd+k v", "markdown.showPreviewToSide", "editorFocus && editorLangId == markdown"},
+}
+
+// defaultBinding is an entry of a default table, as VS Code's
+// keybindings.json writes it.
+type defaultBinding struct{ key, command, when string }
+
+// macKey names a binding of defaultBindings by its key and command.
+type macKey struct{ key, command string }
+
+// pcKeys are VS Code's keys on Windows and Linux for the bindings of
+// defaultBindings that do not carry over with Control for Command; ""
+// leaves the binding out. windowsKeys and linuxKeys are the keys of one
+// of them, which pcKeys does not have.
+var pcKeys = map[macKey]string{
+	// macOS's Control keys of the quick input; elsewhere Control+N and
+	// Control+P are New File and Quick Open.
+	{"ctrl+n", "workbench.action.quickOpenSelectNext"}:     "",
+	{"ctrl+p", "workbench.action.quickOpenSelectPrevious"}: "",
+	{"alt+cmd+right", "workbench.action.nextEditor"}:       "ctrl+pagedown",
+	{"alt+cmd+left", "workbench.action.previousEditor"}:    "ctrl+pageup",
+	// Control+Shift+[ and ] fold.
+	{"shift+cmd+]", "workbench.action.nextEditor"}:      "",
+	{"shift+cmd+[", "workbench.action.previousEditor"}:  "",
+	{"ctrl+1", "workbench.action.openEditorAtIndex1"}:   "alt+1",
+	{"ctrl+2", "workbench.action.openEditorAtIndex2"}:   "alt+2",
+	{"ctrl+3", "workbench.action.openEditorAtIndex3"}:   "alt+3",
+	{"ctrl+4", "workbench.action.openEditorAtIndex4"}:   "alt+4",
+	{"ctrl+5", "workbench.action.openEditorAtIndex5"}:   "alt+5",
+	{"ctrl+6", "workbench.action.openEditorAtIndex6"}:   "alt+6",
+	{"ctrl+7", "workbench.action.openEditorAtIndex7"}:   "alt+7",
+	{"ctrl+8", "workbench.action.openEditorAtIndex8"}:   "alt+8",
+	{"ctrl+9", "workbench.action.openEditorAtIndex9"}:   "alt+9",
+	{"ctrl+0", "workbench.action.lastEditorInGroup"}:    "alt+0",
+	{"alt+cmd+t", "workbench.action.closeOtherEditors"}: "",
+	{"alt+cmd+s", "saveAll"}:                            "ctrl+k s",
+	{"enter", "renameFile"}:                             "f2",
+	{"cmd+down", "explorer.openAndPassFocus"}:           "enter",
+	{"cmd+backspace", "moveFileToTrash"}:                "",
+	// Control+K starts chords in terminals too.
+	{"cmd+k", "workbench.action.terminal.clear"}: "",
+}
+
+var windowsKeys = map[macKey]string{
+	{"ctrl+-", "workbench.action.navigateBack"}:          "alt+left",
+	{"ctrl+shift+-", "workbench.action.navigateForward"}: "alt+right",
+	{"alt+cmd+c", "copyFilePath"}:                        "shift+alt+c",
+	{"cmd+k alt+cmd+c", "copyFilePath"}:                  "ctrl+k shift+alt+c",
+	{"alt+cmd+r", "revealFileInOS"}:                      "shift+alt+r",
+}
+
+var linuxKeys = map[macKey]string{
+	{"ctrl+-", "workbench.action.navigateBack"}: "ctrl+alt+-",
+}

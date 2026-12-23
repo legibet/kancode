@@ -1,0 +1,34 @@
+{
+  "name": "KanCode",
+  "identifier": "dev.legibet.kancode",
+  "version": "0.1.0",
+  "out": "build",
+  "macos": {
+    "icon": "icon/AppIcon.icon",
+    "minimumSystemVersion": "26.0",
+    "infoPlist": {
+      "CFBundleDocumentTypes": [
+        {
+          "CFBundleTypeName": "Text Document",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Alternate",
+          "LSItemContentTypes": ["public.text", "public.source-code", "public.script", "public.json", "public.xml", "public.yaml"]
+        },
+        {
+          "CFBundleTypeName": "Source Code",
+          "CFBundleTypeRole": "Editor",
+          "LSHandlerRank": "Alternate",
+          "CFBundleTypeExtensions": [
+            "go", "mod", "sum", "rs", "py", "pyi", "rb", "php", "pl", "lua", "java", "kt", "kts", "scala", "swift",
+            "c", "h", "cc", "cpp", "cxx", "hpp", "hh", "m", "mm", "cs", "fs", "zig", "dart", "ex", "exs", "erl", "hs",
+            "ml", "clj", "r", "jl", "nim", "js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx", "vue", "svelte",
+            "html", "htm", "css", "scss", "sass", "less", "json", "jsonc", "json5", "jsonl", "xml", "yaml", "yml",
+            "toml", "ini", "cfg", "conf", "env", "properties", "md", "markdown", "mdx", "rst", "txt", "log", "csv",
+            "tsv", "sql", "graphql", "proto", "sh", "bash", "zsh", "fish", "ps1", "bat", "cmake", "mk", "gradle",
+            "tf", "nix", "diff", "patch", "lock", "svg"
+          ]
+        }
+      ]
+    }
+  }
+}

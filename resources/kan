@@ -1,0 +1,49 @@
+#!/bin/sh
+# kan opens files and folders in KanCode. A running KanCode opens them, as
+# the app runs once; paths are made absolute first, as what open starts
+# runs in /, and the current folder is named when none is.
+
+usage() {
+	cat <<'EOF'
+Usage: kan [options] [path[:line[:column]] ...]
+
+Open files and folders in KanCode, the current folder without any.
+A file followed by :line or :line:column opens at that place.
+
+Options:
+  -h, --help     Show this help.
+  -v, --version  Show KanCode's version.
+  --             Read the arguments after it as paths.
+EOF
+}
+
+# The app holding this script, through the symlink in PATH.
+script=$0
+while [ -L "$script" ]; do
+	link=$(readlink "$script")
+	case $link in
+	/*) script=$link ;;
+	*) script=$(dirname "$script")/$link ;;
+	esac
+done
+app=$(cd "$(dirname "$script")/../.." && pwd)
+
+options=1
+for arg do
+	shift
+	if [ -n "$options" ]; then
+		case $arg in
+		--) options=; continue ;;
+		-h | --help) usage; exit 0 ;;
+		-v | --version) exec /usr/libexec/PlistBuddy -c 'Print CFBundleShortVersionString' "$app/Contents/Info.plist" ;;
+		-*) { echo "kan: unknown option $arg"; echo; usage; } >&2; exit 2 ;;
+		esac
+	fi
+	case $arg in
+	/*) ;;
+	*) arg=$PWD/$arg ;;
+	esac
+	set -- "$@" "$arg"
+done
+[ $# -eq 0 ] && set -- "$PWD"
+exec open -n -a "$app" --args "$@"
