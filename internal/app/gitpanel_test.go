@@ -102,6 +102,49 @@ func TestChangesFollowActiveTab(t *testing.T) {
 	}
 }
 
+// The files compared keep their list as the comparison is read again,
+// which every refresh of the Git state does: it stays where the user
+// scrolled it.
+func TestCompareListKeepsItsPlace(t *testing.T) {
+	sess := testSession(t)
+	compared := func(files int) *git.Comparison {
+		c := &git.Comparison{Target: "main", TargetOID: "t", HeadOID: "h", BaseOID: "b"}
+		for i := range files {
+			c.Changes = append(c.Changes, git.Change{Status: 'M', Path: fmt.Sprintf("f%02d.png", i)})
+		}
+		return c
+	}
+	sess.compareTarget.Set("main")
+	sess.comparison.Set(compared(40))
+
+	const height = 260
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(260), s.Height(height)).Children(sess.compareView)
+	}, 260, height)
+	defer tt.Close()
+	inView := func(name string) bool {
+		r, ok := tt.Find(name)
+		return ok && r.Y >= 0 && r.Y+r.H <= height
+	}
+
+	tt.Scroll(ui.Point{X: 100, Y: 150}, 0, 10000)
+	if !inView("f39.png") {
+		t.Fatal("the list did not scroll to its end")
+	}
+	sess.comparison.Set(compared(41))
+	tt.Advance(20 * time.Millisecond)
+	if !inView("f39.png") || inView("f00.png") {
+		t.Fatal("the list went back to its top as the comparison was read again")
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %+v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %+v", se)
+	}
+}
+
 // Row actions collapse until their row is hovered; each hover draws them,
 // not only the first.
 func TestRowActionsDrawOnEveryHover(t *testing.T) {

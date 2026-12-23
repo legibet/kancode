@@ -206,6 +206,9 @@ func (sess *Session) pickCompareTarget() {
 // compareView is the changes list while comparing with a branch: where
 // the comparison stands, then its files.
 func (sess *Session) compareView() {
+	// What heads the files is made anew as the comparison is read again,
+	// with every refresh of the Git state; their list is not, to keep its
+	// place and the row chosen.
 	ui.Dynamic(func() {
 		err := sess.compareErr.Get()
 		c := sess.comparison.Get()
@@ -234,9 +237,9 @@ func (sess *Session) compareView() {
 			case c.TargetAhead:
 				sess.targetAheadCard(c, target)
 			}
-			sess.compareList(c, target)
 		}
 	})
+	sess.compareList()
 }
 
 // baseStrip says what is compared: the merge base, not the target's tip,
@@ -308,50 +311,70 @@ func (sess *Session) compareCard(icon *ui.SVG, color s.Color, msg, action string
 	})
 }
 
-// compareList lists the net changes since the merge base; a file opens as
-// a diff from the merge base to the worktree.
-func (sess *Session) compareList(c *git.Comparison, target string) {
-	if len(c.Changes) == 0 {
-		emptyNote("No changes", "The working tree matches the merge base.")
-		return
-	}
-	key := func(ch git.Change) string { return ch.Path }
-	spec := func(ch git.Change) diffSpec {
-		return diffSpec{kind: diffCompare, path: ch.Path, orig: ch.OrigPath, rev: c.BaseOID, target: target}
-	}
-	list := ui.List(c.Changes, key, func(ch git.Change, lr ui.ListRow) {
-		abs := filepath.Join(sess.root, filepath.FromSlash(ch.Path))
-		name, dir := path.Base(ch.Path), path.Dir(ch.Path)
-		if dir == "." {
-			dir = ""
+// compareList lists the net changes since the merge base, once the
+// comparison is read; a file opens as a diff from the merge base to the
+// worktree.
+func (sess *Session) compareList() {
+	// The comparison read, nil while it is being read or failed.
+	read := func() *git.Comparison {
+		if sess.compareErr.Get() != nil {
+			return nil
 		}
-		// A click shows the diff as a preview; a double click keeps it, as
-		// the list activates the row.
-		lr.Element().OnClick(func() { sess.openDiff(spec(ch), true) })
-		ui.Row().Style(fileRow, s.PaddingLeft(10)).Group().Tooltip(ch.Path).
-			Children(func() {
-				ui.Icon(fileIcon(name)).Style(treeIcon)
-				ui.RichText(func() {
-					ui.Text(name).Style(s.Strikethrough(ch.Status == 'D'))
-					if dir != "" {
-						ui.Text("  "+dir).Style(small, muted)
-					}
-				}).Style(ellipsis, s.Grow(1))
-				ui.Row().Style(rowActions).Children(func() {
-					if ch.Status != 'D' {
-						iconBtn(icFile, "Open File", func() { sess.openFile(abs, openOptions{}) }, rowAction)
-					}
+		return sess.comparison.Get()
+	}
+	changes := ui.NewMemoFunc(func() []git.Change {
+		if c := read(); c != nil {
+			return c.Changes
+		}
+		return nil
+	}, nil)
+	key := func(ch git.Change) string { return ch.Path }
+	// The comparison is the one shown as the row is clicked: a row made
+	// for an earlier read stays as its file does.
+	open := func(ch git.Change, preview bool) {
+		if c := sess.comparison.Peek(); c != nil {
+			sess.openDiff(diffSpec{kind: diffCompare, path: ch.Path, orig: ch.OrigPath, rev: c.BaseOID,
+				target: shortRef(sess.compareTarget.Peek())}, preview)
+		}
+	}
+	ui.Show(func() bool { return len(changes.Get()) > 0 }, func() {
+		list := ui.List(changes, key, func(ch git.Change, lr ui.ListRow) {
+			abs := filepath.Join(sess.root, filepath.FromSlash(ch.Path))
+			name, dir := path.Base(ch.Path), path.Dir(ch.Path)
+			if dir == "." {
+				dir = ""
+			}
+			// A click shows the diff as a preview; a double click keeps it,
+			// as the list activates the row.
+			lr.Element().OnClick(func() { open(ch, true) })
+			ui.Row().Style(fileRow, s.PaddingLeft(10)).Group().Tooltip(ch.Path).
+				Children(func() {
+					ui.Icon(fileIcon(name)).Style(treeIcon)
+					ui.RichText(func() {
+						ui.Text(name).Style(s.Strikethrough(ch.Status == 'D'))
+						if dir != "" {
+							ui.Text("  "+dir).Style(small, muted)
+						}
+					}).Style(ellipsis, s.Grow(1))
+					ui.Row().Style(rowActions).Children(func() {
+						if ch.Status != 'D' {
+							iconBtn(icFile, "Open File", func() { sess.openFile(abs, openOptions{}) }, rowAction)
+						}
+					})
+					ui.Text(string(ch.Status)).Style(s.Width(12), s.NoShrink(true), s.FontSize(11), strong,
+						s.TextAlign(s.Center), s.TextColor(letterColor(ch.Status)))
 				})
-				ui.Text(string(ch.Status)).Style(s.Width(12), s.NoShrink(true), s.FontSize(11), strong,
-					s.TextAlign(s.Center), s.TextColor(letterColor(ch.Status)))
-			})
+		})
+		followTab(list, sess.changeSel, func() string { return sess.worktreeFileOf(sess.activeTab()) }, changes.Peek, key)
+		list.OnActivate(func(ch git.Change) { open(ch, false) })
+		list.RowHeight(26).RowStyle(rowLook).Label("Changes since the merge base").
+			Style(grow, s.Width(s.Fill), s.Background(s.Transparent), s.PaddingX(4))
+		sess.win.chordFirst(list.Element)
+	}, func() {
+		ui.Show(func() bool { return read() != nil }, func() {
+			emptyNote("No changes", "The working tree matches the merge base.")
+		})
 	})
-	followTab(list, sess.changeSel, func() string { return sess.worktreeFileOf(sess.activeTab()) },
-		func() []git.Change { return c.Changes }, key)
-	list.OnActivate(func(ch git.Change) { sess.openDiff(spec(ch), false) })
-	list.RowHeight(26).RowStyle(rowLook).Label("Changes since the merge base").
-		Style(grow, s.Width(s.Fill), s.Background(s.Transparent), s.PaddingX(4))
-	sess.win.chordFirst(list.Element)
 }
 
 // compareRead runs the comparison for refreshGit, off the main thread.
