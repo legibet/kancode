@@ -613,21 +613,6 @@ func (sess *Session) changesList() {
 	})
 }
 
-// followTab has a list of the Git panel choose the row of what the active
-// tab shows, of the key shown returns, and scroll to it, as the file tree
-// does with the active file's row. "" and a key no row has choose none:
-// no row stays chosen once the tab shows something else. Until then the
-// row chosen is the user's to move.
-func followTab[T any](list *ui.ListElement[T, string], sel *ui.Signal[string], shown func() string, rows func() []T, key func(T) string) {
-	list.Select(sel).SelectionColor(selectionWash)
-	ui.Watch(shown, func(k, _ string) {
-		sel.Set(k)
-		if i := slices.IndexFunc(rows(), func(r T) bool { return key(r) == k }); i >= 0 {
-			list.ScrollTo(i, 0)
-		}
-	})
-}
-
 // worktreeFileOf returns the worktree's file a tab shows, relative to the
 // worktree: the file's own tab, or a diff whose new side is the file, not
 // a version Git or local history keeps. "" for none.

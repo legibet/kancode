@@ -143,8 +143,8 @@ func (sess *Session) activeTabFile() string {
 	return t.filePath()
 }
 
-// activeTimelineKey returns the Timeline row key corresponding to the
-// focused tab when it is a history diff, for row selection highlighting.
+// activeTimelineKey returns the key of the Timeline row whose version the
+// active tab shows, a history diff's, "" for none.
 func (sess *Session) activeTimelineKey() string {
 	t := sess.activeTab()
 	if t == nil || t.diff == nil {
@@ -213,11 +213,6 @@ func (sess *Session) watchTimeline() {
 					sess.showTimelineGit(cur.file)
 				}
 			}
-		}
-	})
-	ui.Watch(sess.activeTimelineKey, func(k, _ string) {
-		if k != "" {
-			tl.selected.Set(k)
 		}
 	})
 	ui.OnCleanup(func() {
@@ -633,7 +628,7 @@ func (sess *Session) timelineList() {
 	}, nil)
 
 	ui.Show(func() bool { return len(rows.Get()) > 0 }, func() {
-		list := ui.List(rows, timelineRow.key, func(r timelineRow, _ ui.ListRow) {
+		list := ui.List(rows, timelineRow.key, func(r timelineRow, lr ui.ListRow) {
 			switch {
 			case r.failed != "":
 				sess.timelineFailedRow(r.failed)
@@ -647,23 +642,26 @@ func (sess *Session) timelineList() {
 					OnClick(sess.loadMoreTimelineGit).
 					Children(func() { ui.Text("Load More") })
 			case r.local != nil:
-				sess.timelineLocalRow(r.file, *r.local)
+				sess.timelineLocalRow(r.file, *r.local, lr.Element())
 			case r.commit != nil:
-				sess.timelineCommitRow(r.file, *r.commit)
+				sess.timelineCommitRow(r.file, *r.commit, lr.Element())
 			}
-		}).Select(tl.selected).
-			OnActivate(func(r timelineRow) {
-				switch {
-				case r.failed != "":
-					sess.retryTimeline(r.failed)
-				case r.more:
-					sess.loadMoreTimelineGit()
-				case r.local != nil:
-					sess.openLocalHistoryDiff(r.file, *r.local, false)
-				case r.commit != nil:
-					sess.openTimelineCommitDiff(r.file, *r.commit, false)
-				}
-			})
+		})
+		followTab(list, tl.selected, sess.activeTimelineKey, rows.Peek, timelineRow.key)
+		// Enter does what a click on a row that reads again or lists more
+		// does, and what a double click on a version does.
+		list.OnActivate(func(r timelineRow) {
+			switch {
+			case r.failed != "":
+				sess.retryTimeline(r.failed)
+			case r.more:
+				sess.loadMoreTimelineGit()
+			case r.local != nil:
+				sess.openLocalHistoryDiff(r.file, *r.local, false)
+			case r.commit != nil:
+				sess.openTimelineCommitDiff(r.file, *r.commit, false)
+			}
+		})
 		list.Ref(&tl.el)
 		list.RowHeight(26).RowStyle(rowLook).Label("Timeline").Style(grow, s.Width(s.Fill), s.Background(s.Transparent), s.PaddingX(4))
 		sess.win.chordFirst(list.Element)
@@ -717,15 +715,13 @@ func (sess *Session) retryTimeline(source string) {
 	}
 }
 
-func (sess *Session) timelineLocalRow(abs string, e localhistory.Entry) {
+// timelineLocalRow fills listRow, the list's, with a local history entry.
+func (sess *Session) timelineLocalRow(abs string, e localhistory.Entry, listRow ui.Element) {
 	tip := fmt.Sprintf("%s · %s", e.Time.Local().Format("Jan 2, 2006 at 15:04:05"), formatSize(e.Size))
+	// A click shows the diff as a preview; a double click keeps it, as
+	// the list activates the row.
+	listRow.OnClick(func() { sess.openLocalHistoryDiff(abs, e, true) })
 	row := ui.Row().Style(timelineRowStyle).Group().Tooltip(tip).
-		OnClick(func() { sess.openLocalHistoryDiff(abs, e, true) }).
-		OnPointer(func(ev ui.PointerEvent) {
-			if ev.Kind == ui.PointerPress && ev.Clicks == 2 {
-				sess.openLocalHistoryDiff(abs, e, false)
-			}
-		}).
 		Children(func() {
 			ui.Icon(icClock).Style(s.Width(12), s.Height(12), muted, s.NoShrink(true))
 			ui.Text(localSourceLabel(e.Source)).Style(ellipsis, s.Grow(1))
@@ -754,14 +750,12 @@ func (sess *Session) prevLocalEntry(id string) (localhistory.Entry, bool) {
 	return localhistory.Entry{}, false
 }
 
-func (sess *Session) timelineCommitRow(abs string, c git.FileLogEntry) {
+// timelineCommitRow fills listRow, the list's, with a commit of the file.
+func (sess *Session) timelineCommitRow(abs string, c git.FileLogEntry, listRow ui.Element) {
+	// A click shows the diff as a preview; a double click keeps it, as
+	// the list activates the row.
+	listRow.OnClick(func() { sess.openTimelineCommitDiff(abs, c, true) })
 	row := ui.Row().Style(timelineRowStyle).Group().
-		OnClick(func() { sess.openTimelineCommitDiff(abs, c, true) }).
-		OnPointer(func(ev ui.PointerEvent) {
-			if ev.Kind == ui.PointerPress && ev.Clicks == 2 {
-				sess.openTimelineCommitDiff(abs, c, false)
-			}
-		}).
 		Children(func() {
 			ui.Icon(icGitCommit).Style(s.Width(12), s.Height(12), muted, s.NoShrink(true))
 			ui.RichText(func() {

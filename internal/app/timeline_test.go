@@ -147,6 +147,69 @@ func TestTimelineViewReactivity(t *testing.T) {
 	}
 }
 
+// The Timeline chooses the row of the version the active tab shows, a
+// history diff's, and none once the tab shows the file itself. The row
+// chosen keeps its text's color while the list has the keyboard, on the
+// quiet wash of the sidebar's lists.
+func TestTimelineFollowsActiveTab(t *testing.T) {
+	sess := testSession(t)
+	file := filepath.Join(sess.root, "main.go")
+	t0 := time.Date(2026, 12, 20, 14, 30, 0, 0, time.Local)
+	saved := localhistory.Entry{ID: "e1", Time: t0, Source: localhistory.SourceSave, Size: 128}
+	before := localhistory.Entry{ID: "e0", Time: t0.Add(-time.Minute), Source: localhistory.SourceBeforeSave, Size: 64}
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(260), s.Height(500)).Children(func() {
+			sess.fileTreeView()
+		})
+	}, 260, 500)
+	defer tt.Close()
+	sess.win.timelineOpen.Set(true)
+	sess.timeline.file.Set(file)
+	sess.timeline.local.Set([]localhistory.Entry{saved, before})
+	tt.Advance(20 * time.Millisecond)
+	show := func(tab *Tab) {
+		sess.focused.Peek().add(tab, false)
+		tt.Advance(20 * time.Millisecond)
+	}
+
+	show(sess.newDiffTab(diffSpec{kind: diffLocalHistory, path: "main.go", entryID: before.ID}, false))
+	if got, want := sess.timeline.selected.Peek(), (timelineRow{file: file, local: &before}).key(); got != want {
+		t.Fatalf("row chosen %q, want %q", got, want)
+	}
+
+	// Dark text on a light row: no pixel of the name is lighter than the
+	// row around it, as white text on the accent's place would be.
+	sess.timeline.el.Focus()
+	tt.Advance(20 * time.Millisecond)
+	name, ok := tt.Find("Before Save")
+	if !ok {
+		t.Fatal("no row of the entry chosen")
+	}
+	img := tt.Image()
+	light := func(x, y int) int { c := img.RGBAAt(x, y); return int(c.R) + int(c.G) + int(c.B) }
+	row := light(int(name.X+name.W)-2, int(name.Y+name.H/2))
+	for y := int(name.Y); y < int(name.Y+name.H); y++ {
+		for x := int(name.X); x < int(name.X+name.W); x++ {
+			if light(x, y) > row {
+				t.Fatalf("the chosen row's text is lighter than the row at (%d, %d)", x, y)
+			}
+		}
+	}
+
+	show(sess.viewerTab(tabImage, file, false))
+	if got := sess.timeline.selected.Peek(); got != "" {
+		t.Fatalf("row chosen %q with the file's own tab active, want none", got)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %+v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %+v", se)
+	}
+}
+
 // TestTimelineHeaderHitArea checks that the whole Timeline header toggles
 // the section, as Git's History header does, while the filter button over
 // its right end stays a button of its own, read by assistive technology.
