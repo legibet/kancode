@@ -3,6 +3,7 @@ package app
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -56,10 +57,14 @@ func TestRecentProjects(t *testing.T) {
 	w := &Window{app: a, root: filepath.Join(src, "kancode"), commonDir: filepath.Join(src, "kancode", ".git")}
 
 	got := a.recentProjects(w)
+	workDir := filepath.Join("~", "work")
+	if runtime.GOOS == "windows" {
+		workDir = filepath.Join(home, "work")
+	}
 	want := []recentProject{
 		{key: filepath.Join(src, "kancode", ".git"), path: filepath.Join(src, "kancode-review"), name: "kancode", dir: src},
 		{key: filepath.Join(src, "notes"), path: filepath.Join(src, "notes"), name: "notes", dir: src},
-		{key: filepath.Join(home, "work", "mygo", ".git"), path: filepath.Join(home, "work", "mygo"), name: "mygo", dir: filepath.Join("~", "work")},
+		{key: filepath.Join(home, "work", "mygo", ".git"), path: filepath.Join(home, "work", "mygo"), name: "mygo", dir: workDir},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("recentProjects =\n%+v\nwant\n%+v", got, want)
