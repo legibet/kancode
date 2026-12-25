@@ -1,6 +1,16 @@
-# KanCode
+<div align="center">
+  <img src="resources/icon.png" width="112" height="112" alt="KanCode icon" />
+  <h1>KanCode</h1>
+  <p>A lightweight native code editor built with Go and <a href="https://github.com/egoist/mygo">MyGo</a>.</p>
+</div>
 
-A lightweight native code editor built with Go and [MyGo](https://github.com/egoist/mygo).
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/screenshot-dark.webp" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/images/screenshot-light.webp" />
+    <img src="docs/images/screenshot-light.webp" alt="KanCode workspace showing Git changes, commit history, and a side-by-side diff" />
+  </picture>
+</p>
 
 ## Install
 
