@@ -279,7 +279,7 @@ func (sess *Session) fileTreeView() {
 	// Keep the Timeline following the active file while Explorer is shown.
 	sess.watchTimeline()
 	treePane := func() {
-		sess.fileTreeList()
+		ui.Show(sess.removed, sess.removedNote, sess.fileTreeList)
 	}
 	ui.Column().Style(grow, s.Width(s.Fill)).Children(func() {
 		ui.Show(w.timelineOpen.Get, func() {

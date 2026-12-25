@@ -138,9 +138,7 @@ var (
 // gitView is the Source Control view of the session.
 func (sess *Session) gitView() {
 	ui.Show(sess.hasRepo, func() {
-		ui.Show(sess.removed, func() {
-			emptyNote("Worktree removed", "Its folder is gone. Save As keeps the unsaved changes of its files.")
-		}, sess.gitPanel)
+		ui.Show(sess.removed, sess.removedNote, sess.gitPanel)
 	}, func() {
 		// The folder may well be in a worktree: without a git to use,
 		// KanCode can't tell.

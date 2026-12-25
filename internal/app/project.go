@@ -370,6 +370,35 @@ func projectRoot(key string) string {
 	return key
 }
 
+// projectDir returns the directory the project of key opens in: the
+// worktree it showed last, shown, or once that is gone the first of the
+// repository's still there, the main one unless it is bare; false when
+// the project is gone. It reads the disk and may run git: not on the main
+// thread.
+func projectDir(key, shown string) (string, bool) {
+	isDir := func(path string) bool {
+		fi, err := os.Stat(path)
+		return err == nil && fi.IsDir()
+	}
+	if isDir(shown) {
+		return shown, true
+	}
+	if !isDir(key) {
+		return "", false
+	}
+	list, err := (&git.Repo{CommonDir: key}).Worktrees(context.Background())
+	if err != nil {
+		log.Printf("git worktree list: %v", err)
+		return "", false
+	}
+	for _, wt := range list {
+		if !wt.Bare && isDir(wt.Path) {
+			return wt.Path, true
+		}
+	}
+	return "", false
+}
+
 // abbreviateHome writes the user's home directory in path as ~, as VS
 // Code does; not on Windows, whose paths don't know ~.
 func abbreviateHome(path string) string {
@@ -445,10 +474,13 @@ func (w *Window) openRecent() {
 			}
 			// Reading folders may wait on a disk asleep or a network.
 			go func() {
-				there := slices.DeleteFunc(slices.Clone(all), func(p recentProject) bool {
-					fi, err := os.Stat(p.path)
-					return err != nil || !fi.IsDir()
-				})
+				there := []recentProject{}
+				for _, p := range all {
+					if dir, ok := projectDir(p.key, p.path); ok {
+						p.path = dir
+						there = append(there, p)
+					}
+				}
 				w.native.Update(func() {
 					if shown == nil {
 						shown = there

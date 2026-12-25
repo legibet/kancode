@@ -2,6 +2,7 @@ package app
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -69,6 +70,42 @@ func TestRecentProjects(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Fatalf("recentProjects =\n%+v\nwant\n%+v", got, want)
 	}
+}
+
+// A project opens in the worktree it showed last, or once that is
+// deleted in another of its repository's; one whose folder is gone doesn't.
+func TestProjectDir(t *testing.T) {
+	base, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", base, "-c", "user.name=t", "-c", "user.email=t@example.com"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	app, review := filepath.Join(base, "app"), filepath.Join(base, "review")
+	bare, linked, gone := filepath.Join(base, "bare.git"), filepath.Join(base, "linked"), filepath.Join(base, "gone")
+	run("init", "-q", app)
+	run("-C", app, "commit", "-q", "--allow-empty", "-m", "init")
+	run("-C", app, "worktree", "add", "-q", "-b", "review", review)
+	run("clone", "-q", "--bare", app, bare)
+	run("-C", bare, "worktree", "add", "-q", "-b", "linked", linked)
+	key := filepath.Join(app, ".git")
+
+	check := func(name, key, shown, want string) {
+		t.Helper()
+		if got, ok := projectDir(key, shown); got != want || ok != (want != "") {
+			t.Errorf("%s: projectDir = %q, %v, want %q", name, got, ok, want)
+		}
+	}
+	check("worktree there", key, review, review)
+	run("-C", app, "worktree", "remove", review)
+	check("worktree removed", key, review, app)
+	check("bare repository's worktree removed", bare, gone, linked)
+	check("plain directory gone", gone, gone, "")
 }
 
 // A new window takes the lowest number no window has, skipping those of

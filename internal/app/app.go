@@ -299,12 +299,19 @@ func locate(path string) (place, error) {
 	return pl, nil
 }
 
-// locateThen locates path and runs then with its place, on the main
-// thread. Meanwhile the app counts it among the paths on their way to a
-// window (windowless).
-func (a *App) locateThen(path string, then func(place, error)) {
+// locateThen locates the path of o and runs then with its place, on the
+// main thread. A project restored whose worktree shown last is gone opens
+// in another (projectDir). Meanwhile the app counts the path among those
+// on their way to a window (windowless).
+func (a *App) locateThen(o opening, then func(place, error)) {
 	a.opening++
 	go func() {
+		path := o.path
+		if o.project != "" {
+			if dir, ok := projectDir(o.project, path); ok {
+				path = dir
+			}
+		}
 		pl, err := locate(path)
 		mygo.RunOnMain(func() {
 			a.opening--
@@ -348,7 +355,7 @@ func (a *App) openAll(paths []opening, done func()) {
 		return
 	}
 	for i, p := range paths {
-		a.locateThen(p.path, func(pl place, err error) {
+		a.locateThen(p, func(pl place, err error) {
 			switch {
 			case err != nil:
 				log.Printf("open %s: %v", p.path, err)

@@ -9,6 +9,8 @@ Implementation: `internal/app/{window,project,session,state,cli}.go` and `resour
 - Opening or switching to any worktree of an already-open repository focuses that window and activates that worktree.
 - Inactive worktree sessions preserve UI state but stop file watches and Git refreshes, performing a full refresh and document recheck when reactivated.
 - When a worktree is deleted on disk, its session is marked removed and unsaved documents can only Save As so KanCode never recreates the deleted directory.
+  - The window stays on the removed session, which may hold unsaved documents and live terminals, instead of switching away by itself. Explorer and Source Control say the worktree is gone and offer another one, and the project menu lists the remaining worktrees even when only one is left.
+  - A project whose last shown worktree is gone still appears in Recent Projects and reopens at launch, in the first remaining worktree (the main one unless the repository is bare).
 
 ## Adopting a Repository Created in a Plain Directory
 

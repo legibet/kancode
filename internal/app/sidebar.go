@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -210,8 +209,8 @@ func (w *Window) projectBar() {
 	})
 }
 
-// projectMenu lists the repository's worktrees, when it has others, the
-// projects used lately, and the ways to open one.
+// projectMenu lists the repository's worktrees, when there are others than
+// the one shown, the projects used lately, and the ways to open one.
 func (w *Window) projectMenu(done func()) {
 	// The lists scroll in a short window; the ways to open a project stay
 	// under them.
@@ -234,9 +233,11 @@ func (w *Window) projectMenu(done func()) {
 }
 
 // projectLists lists in the project menu the repository's worktrees, when
-// it has others, and the projects used lately.
+// there are others than the one shown, and the projects used lately.
 func (w *Window) projectLists(done func()) {
-	ui.Show(func() bool { return len(w.worktrees.Get()) > 1 || w.worktreesErr.Get() != nil }, func() {
+	ui.Show(func() bool {
+		return len(w.worktrees.Get()) > 1 || w.session.Get().removed.Get() || w.worktreesErr.Get() != nil
+	}, func() {
 		w.worktreeList(done)
 		ui.Box().Style(menuSeparator)
 	})
@@ -247,7 +248,8 @@ func (w *Window) projectLists(done func()) {
 	go func() {
 		var there []recentProject
 		for _, p := range all {
-			if fi, err := os.Stat(p.path); err == nil && fi.IsDir() {
+			if dir, ok := projectDir(p.key, p.path); ok {
+				p.path = dir
 				if there = append(there, p); len(there) == 8 {
 					break
 				}
@@ -339,6 +341,30 @@ func worktreeDesc(wt git.Worktree) string {
 	return wt.Branch
 }
 
+// removedNote fills a view of a session whose worktree is gone, with a
+// button to go on in another of the repository's: the main one unless it
+// is bare.
+func (sess *Session) removedNote() {
+	w := sess.win
+	ui.Column().Style(grow, s.Width(s.Fill), s.Align(s.Center), s.Padding(48, 24), s.Gap(4)).Children(func() {
+		ui.Text("Worktree removed").Style(label, strong, muted)
+		ui.Text("Its folder is gone. Save As keeps the unsaved changes of its files.").Style(small, muted, s.TextAlign(s.Center))
+		ui.DynamicOn(func() string {
+			for _, wt := range w.worktrees.Get() {
+				if wt.Path != sess.root && !wt.Prunable {
+					return wt.Path
+				}
+			}
+			return ""
+		}, func(other string) {
+			if other != "" {
+				ui.Button("Switch to "+filepath.Base(other)).Style(s.MarginTop(10), s.Height(24), s.FontSize(11.5)).
+					OnClick(func() { w.switchTo(other, nil) })
+			}
+		})
+	})
+}
+
 // pickWorktree lists the repository's worktrees in the quick input, as
 // the project menu does, for the keyboard and a hidden sidebar. The first
 // one to switch to comes chosen, so that Return goes back and forth
@@ -391,9 +417,10 @@ func syncCounts(st *git.Status) string {
 func init() {
 	register(&command{id: "workbench.action.focusSideBar", category: "View", title: "Focus into Primary Side Bar", folder: true,
 		run: (*Window).focusSideBar},
-		// VS Code's ID: Open Worktree in Current Window does the same.
+		// VS Code's ID: Open Worktree in Current Window does the same. It
+		// is also the way out of a worktree removed.
 		&command{id: "git.openWorktree", category: "Git", title: "Switch Worktree…",
-			enabled: func(w *Window) bool { return w.gitSession() != nil }, run: (*Window).pickWorktree})
+			enabled: func(w *Window) bool { return w.commonDir != "" }, run: (*Window).pickWorktree})
 }
 
 // focusSideBar gives the keyboard to the sidebar's view, showing the
