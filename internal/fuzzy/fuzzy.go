@@ -87,9 +87,6 @@ type Query struct {
 	whole                      piece
 	// pieces holds the space-separated pieces when there are two or more.
 	pieces []piece
-	// pieceOrder holds indices into pieces ordered by selectivity (longer
-	// and quoted pieces first) for pre-filtering and scoring.
-	pieceOrder []int
 }
 
 // piece is one part of a query that must match.
@@ -117,21 +114,6 @@ func PrepareQuery(original string) *Query {
 		}
 		if len(q.pieces) < 2 {
 			q.pieces = nil
-		} else {
-			q.pieceOrder = make([]int, len(q.pieces))
-			for i := range q.pieceOrder {
-				q.pieceOrder[i] = i
-			}
-			slices.SortStableFunc(q.pieceOrder, func(a, b int) int {
-				pa, pb := &q.pieces[a], &q.pieces[b]
-				if c := cmp.Compare(len(pb.lower), len(pa.lower)); c != 0 {
-					return c
-				}
-				if pa.contiguous != pb.contiguous {
-					return boolOrder(pa.contiguous)
-				}
-				return 0
-			})
 		}
 	}
 	return q
@@ -196,20 +178,6 @@ func (p *piece) mayMatch(a, b, c string) bool {
 	return false
 }
 
-// mayMatchItem reports whether p's characters occur in order in the
-// candidate's combined text (Description + sep + Label, or Label alone
-// when Description is empty).
-func (p *piece) mayMatchItem(it *Item) bool {
-	if it.Description == "" {
-		return p.advance(it.Label, 0) == len(p.lower)
-	}
-	sep := ""
-	if it.Path != "" {
-		sep = "/"
-	}
-	return p.mayMatch(it.Description, sep, it.Label)
-}
-
 // advance returns how many of p's characters, starting at qi, occur in
 // order in s.
 func (p *piece) advance(s string, qi int) int {
@@ -217,48 +185,15 @@ func (p *piece) advance(s string, qi int) int {
 	if !p.ascii {
 		return p.advanceRunes(s, qi)
 	}
-	i := 0
-	for qi < len(q) && i < len(s) {
-		want := byte(q[qi])
-		switch {
-		case 'a' <= want && want <= 'z':
-			for ; i < len(s); i++ {
-				c := s[i]
-				if c >= utf8.RuneSelf {
-					// Some non-ASCII runes lowercase to ASCII ones (the Kelvin
-					// sign to k), so decode from here on.
-					return p.advanceRunes(s[i:], qi)
-				}
-				if c|0x20 == want {
-					qi++
-					i++
-					break
-				}
-			}
-		case want == '/' || want == '\\':
-			for ; i < len(s); i++ {
-				c := s[i]
-				if c >= utf8.RuneSelf {
-					return p.advanceRunes(s[i:], qi)
-				}
-				if c == '/' || c == '\\' {
-					qi++
-					i++
-					break
-				}
-			}
-		default:
-			for ; i < len(s); i++ {
-				c := s[i]
-				if c >= utf8.RuneSelf {
-					return p.advanceRunes(s[i:], qi)
-				}
-				if c == want {
-					qi++
-					i++
-					break
-				}
-			}
+	for i := 0; i < len(s) && qi < len(q); i++ {
+		c := s[i]
+		if c >= utf8.RuneSelf {
+			// Some non-ASCII runes lowercase to ASCII ones (the Kelvin
+			// sign to k), so decode from here on.
+			return p.advanceRunes(s[i:], qi)
+		}
+		if sameChar(q[qi], toLower(rune(c))) {
+			qi++
 		}
 	}
 	return qi
@@ -429,21 +364,26 @@ func (s *scratch) scoreItem(it *Item, q *Query) int {
 		}
 		return pathIdentityScore
 	}
+	sep := ""
+	if it.Path != "" {
+		sep = "/"
+	}
 	preferLabel := it.Path == "" || !q.containsPathSeparator
 	if q.pieces == nil {
-		if !q.whole.mayMatchItem(it) {
+		if !q.whole.mayMatch(it.Description, sep, it.Label) {
 			return 0
 		}
-		return s.scorePiece(it, &q.whole, preferLabel)
+		return s.scorePiece(it, &q.whole, sep, preferLabel)
 	}
-	for _, idx := range q.pieceOrder {
-		if !q.pieces[idx].mayMatchItem(it) {
+	// Check every piece before scoring any, which costs far more.
+	for i := range q.pieces {
+		if !q.pieces[i].mayMatch(it.Description, sep, it.Label) {
 			return 0
 		}
 	}
 	total := 0
-	for _, idx := range q.pieceOrder {
-		score := s.scorePiece(it, &q.pieces[idx], preferLabel)
+	for i := range q.pieces {
+		score := s.scorePiece(it, &q.pieces[i], sep, preferLabel)
 		if score == 0 {
 			s.label, s.desc = s.label[:0], s.desc[:0]
 			return 0
@@ -463,10 +403,11 @@ func samePath(a, b string) bool {
 }
 
 // scorePiece scores one piece of a query and appends its matches to
-// s.label and s.desc. The caller has checked mayMatchItem.
-func (s *scratch) scorePiece(it *Item, p *piece, preferLabel bool) int {
+// s.label and s.desc. sep goes between the description and the label; the
+// caller has checked that p may match the three together.
+func (s *scratch) scorePiece(it *Item, p *piece, sep string, preferLabel bool) int {
 	allowNonContiguous := !p.contiguous
-	if it.Description == "" || (preferLabel && p.mayMatch(it.Label, "", "")) {
+	if (preferLabel || it.Description == "") && p.mayMatch(it.Label, "", "") {
 		s.load(it.Label, "", "")
 		if score := s.score(p, allowNonContiguous); score > 0 {
 			n, m := len(s.runes), len(p.lower)
@@ -483,10 +424,6 @@ func (s *scratch) scorePiece(it *Item, p *piece, preferLabel bool) int {
 	}
 	if it.Description == "" {
 		return 0
-	}
-	sep := ""
-	if it.Path != "" {
-		sep = "/"
 	}
 	s.load(it.Description, sep, it.Label)
 	score := s.score(p, allowNonContiguous)
