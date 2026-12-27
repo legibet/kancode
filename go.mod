@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/egoist/mygo v1.0.0-beta.15
-	github.com/odvcencio/gotreesitter v1.0.0-rc.2
+	github.com/odvcencio/gotreesitter v1.0.0-rc.4
 	golang.org/x/image v0.49.0
 	golang.org/x/net v0.65.0
 	golang.org/x/sys v0.51.0
