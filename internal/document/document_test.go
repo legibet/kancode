@@ -1020,29 +1020,49 @@ func TestMoveSymlink(t *testing.T) {
 	}
 }
 
-// A file opened while it moves waits for the move, rather than make a
-// document of the path it leaves; then it opens where it is, if there.
+// Files opened during a move wait for it: the old path is gone after, and
+// the new one gives the document that moved there, not a second one.
 func TestOpenWaitsForMove(t *testing.T) {
 	e := newEnv(t)
 	from, to := e.file("a.txt", "a\n"), filepath.Join(e.dir, "b.txt")
-	proceed, moved := make(chan struct{}), false
+	a := e.open(from)
+	renamed, proceed := make(chan struct{}), make(chan struct{})
+	moved := false
 	e.r.Move(from, func() (string, error) {
 		err := os.Rename(from, to)
+		close(renamed)
 		<-proceed
 		return to, err
-	}, func(err error) { moved = true })
-	e.until(func() bool { return len(e.r.moving) > 0 })
-	finished := false
-	var openErr error
-	e.r.Open(from, func(d *Document, err error) { finished, openErr = true, err })
-	e.until(func() bool { return len(e.r.deferred) == 1 })
-	if finished {
-		t.Fatal("the open went through during the move")
+	}, func(err error) {
+		if err != nil {
+			t.Error(err)
+		}
+		moved = true
+	})
+	e.until(func() bool {
+		select {
+		case <-renamed:
+			return true
+		default:
+			return false
+		}
+	})
+	opened := 0
+	var oldErr, newErr error
+	var got *Document
+	e.r.Open(from, func(_ *Document, err error) { oldErr = err; opened++ })
+	e.r.Open(to, func(d *Document, err error) { got, newErr = d, err; opened++ })
+	e.until(func() bool { return opened > 0 || len(e.r.deferred) == 2 })
+	if opened > 0 {
+		t.Error("an open went through during the move")
 	}
 	close(proceed)
-	e.until(func() bool { return moved && finished })
-	if !errors.Is(openErr, fs.ErrNotExist) {
-		t.Errorf("open of the path moved from: %v", openErr)
+	e.until(func() bool { return moved && opened == 2 })
+	if !errors.Is(oldErr, fs.ErrNotExist) {
+		t.Errorf("open of the old path: %v", oldErr)
+	}
+	if newErr != nil || got != a {
+		t.Errorf("open of the new path gives another document (%v)", newErr)
 	}
 }
 
