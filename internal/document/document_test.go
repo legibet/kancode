@@ -709,11 +709,11 @@ func TestReleaseFreesDocument(t *testing.T) {
 		t.Fatal("a reverted document no one holds stayed open")
 	}
 	d = nil
-	runtime.GC()
-	runtime.GC()
-	if buf.Value() != nil {
-		t.Error("the buffer of a closed document is still referenced")
-	}
+	// The goroutine that read the file may hold it until it exits.
+	e.until(func() bool {
+		runtime.GC()
+		return buf.Value() == nil
+	})
 }
 
 // TestSignalsWithoutWindow follows a document's state with a watch made
