@@ -364,13 +364,26 @@ func (s *scratch) scoreItem(it *Item, q *Query) int {
 		}
 		return pathIdentityScore
 	}
+	sep := ""
+	if it.Path != "" {
+		sep = "/"
+	}
 	preferLabel := it.Path == "" || !q.containsPathSeparator
 	if q.pieces == nil {
-		return s.scorePiece(it, &q.whole, preferLabel)
+		if !q.whole.mayMatch(it.Description, sep, it.Label) {
+			return 0
+		}
+		return s.scorePiece(it, &q.whole, sep, preferLabel)
+	}
+	// Check every piece before scoring any, which costs far more.
+	for i := range q.pieces {
+		if !q.pieces[i].mayMatch(it.Description, sep, it.Label) {
+			return 0
+		}
 	}
 	total := 0
 	for i := range q.pieces {
-		score := s.scorePiece(it, &q.pieces[i], preferLabel)
+		score := s.scorePiece(it, &q.pieces[i], sep, preferLabel)
 		if score == 0 {
 			s.label, s.desc = s.label[:0], s.desc[:0]
 			return 0
@@ -390,8 +403,9 @@ func samePath(a, b string) bool {
 }
 
 // scorePiece scores one piece of a query and appends its matches to
-// s.label and s.desc.
-func (s *scratch) scorePiece(it *Item, p *piece, preferLabel bool) int {
+// s.label and s.desc. sep goes between the description and the label; the
+// caller has checked that p may match the three together.
+func (s *scratch) scorePiece(it *Item, p *piece, sep string, preferLabel bool) int {
 	allowNonContiguous := !p.contiguous
 	if (preferLabel || it.Description == "") && p.mayMatch(it.Label, "", "") {
 		s.load(it.Label, "", "")
@@ -409,13 +423,6 @@ func (s *scratch) scorePiece(it *Item, p *piece, preferLabel bool) int {
 		}
 	}
 	if it.Description == "" {
-		return 0
-	}
-	sep := ""
-	if it.Path != "" {
-		sep = "/"
-	}
-	if !p.mayMatch(it.Description, sep, it.Label) {
 		return 0
 	}
 	s.load(it.Description, sep, it.Label)
