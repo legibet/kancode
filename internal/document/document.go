@@ -76,9 +76,10 @@ type Registry struct {
 	// the name of an untitled one.
 	docs     map[string]*Document
 	untitled int // the number of the last untitled document
-	// moving are the canonical paths of the files moving, and deferred
-	// the opens of files there, which wait for the moves to end.
-	moving   []string
+	// moving counts the moves running, and deferred are the opens waiting
+	// for them to end. All opens wait, not only those of the files moving:
+	// a path resolved during a move may already be the file's new one.
+	moving   int
 	deferred []func()
 	// pending are the backups being written or deleted, which Flush
 	// waits for.
@@ -205,10 +206,10 @@ func (r *Registry) Open(path string, done func(*Document, error)) {
 		key, err := Canonical(path)
 		r.post(func() {
 			switch d := r.docs[key]; {
+			case r.moving > 0:
+				r.deferred = append(r.deferred, func() { r.Open(path, done) })
 			case err != nil:
 				done(nil, err)
-			case r.isMoving(key):
-				r.deferred = append(r.deferred, func() { r.Open(path, done) })
 			case d != nil:
 				d.refs++
 				done(d, nil)
@@ -227,8 +228,8 @@ func (r *Registry) load(key string, done func(*Document, error)) {
 			f.err = &fs.PathError{Op: "open", Path: key, Err: fs.ErrNotExist}
 		}
 		r.post(func() {
-			if r.isMoving(key) {
-				// Read as it moved: read it again where it is after.
+			if r.moving > 0 {
+				// It may have moved as it was read: read it again after.
 				r.deferred = append(r.deferred, func() { r.Open(key, done) })
 				return
 			}
@@ -244,11 +245,6 @@ func (r *Registry) load(key string, done func(*Document, error)) {
 			done(d, nil)
 		})
 	}()
-}
-
-// isMoving reports whether the file at key is moving.
-func (r *Registry) isMoving(key string) bool {
-	return slices.ContainsFunc(r.moving, func(from string) bool { return within(key, from) })
 }
 
 // NewUntitled returns a new empty untitled document, retained for the
@@ -357,10 +353,11 @@ func (r *Registry) MarkRestored(dir string) {
 // Move moves the file or directory at path with move, run on a goroutine,
 // which returns where it went. The documents of the files moved save and
 // read nothing meanwhile, so that no save writes the old path once the
-// file left it, and opens of files there wait; then they follow it, keeping their text and what they
-// know of the file, as a rename leaves its bytes and modification time as
-// they were. One whose new path another document holds stays where it
-// was. A symlink moves alone: the documents are of the file it points to.
+// file left it, and opens wait; then they follow it, keeping their text
+// and what they know of the file, as a rename leaves its bytes and
+// modification time as they were. One whose new path another document
+// holds stays where it was. A symlink moves alone: the documents are of
+// the file it points to.
 func (r *Registry) Move(path string, move func() (string, error), done func(error)) {
 	go func() {
 		from := ""
@@ -373,9 +370,9 @@ func (r *Registry) Move(path string, move func() (string, error), done func(erro
 			return
 		}
 		r.post(func() {
+			r.moving++
 			var held []*Document
 			if from != "" {
-				r.moving = append(r.moving, from)
 				for _, d := range r.docs {
 					if d.name == "" && within(d.key, from) {
 						held = append(held, d)
@@ -390,19 +387,17 @@ func (r *Registry) Move(path string, move func() (string, error), done func(erro
 						to, err = Canonical(to)
 					}
 					r.post(func() {
-						if from != "" {
-							if err == nil {
-								r.moved(from, to)
-								if r.onMove != nil {
-									r.onMove(from, to)
-								}
+						r.moving--
+						if err == nil && from != "" {
+							r.moved(from, to)
+							if r.onMove != nil {
+								r.onMove(from, to)
 							}
-							r.moving = slices.Delete(r.moving, slices.Index(r.moving, from), slices.Index(r.moving, from)+1)
 						}
 						for _, next := range release {
 							next()
 						}
-						// Opens under another move still going wait again.
+						// With another move still going, the opens wait again.
 						waiting := r.deferred
 						r.deferred = nil
 						for _, open := range waiting {
