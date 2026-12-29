@@ -223,21 +223,6 @@ func (s *Store) PruneAsync() {
 	})
 }
 
-// Prune runs retention pruning at timestamp now, waiting for completion.
-func (s *Store) Prune(now time.Time) {
-	if s.dir == "" {
-		return
-	}
-	done := make(chan struct{})
-	s.enqueue(func() {
-		s.ioMu.Lock()
-		s.pruneLocked(now.UTC())
-		s.ioMu.Unlock()
-		close(done)
-	})
-	<-done
-}
-
 // DeleteEntry removes one entry from path's local history.
 func (s *Store) DeleteEntry(path, id string) error {
 	if s.dir == "" || path == "" || id == "" {
