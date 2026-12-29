@@ -131,10 +131,7 @@ func (ix *Index) work() {
 		path := ix.queue[0]
 		ix.queue = ix.queue[1:]
 		delete(ix.queued, path)
-		gen, ok := ix.gen[path]
-		if !ok {
-			continue
-		}
+		gen := ix.gen[path]
 		old := ix.files[path]
 		ix.mu.Unlock()
 		fs := readFile(path, old)
