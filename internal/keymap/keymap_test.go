@@ -119,8 +119,8 @@ func TestLoad(t *testing.T) {
 		t.Errorf("last binding %v %q", last.Shortcut, last.Command)
 	}
 	seq := km.bindings[len(km.bindings)-2]
-	if seq.Command != "workbench.action.terminal.sendSequence" || string(seq.Args) != `{ "text": "date\u000D" }` {
-		t.Errorf("args binding %q %s", seq.Command, seq.Args)
+	if seq.Command != "workbench.action.terminal.sendSequence" || seq.Shortcut.String() != "ctrl+shift+d" {
+		t.Errorf("args binding %v %q", seq.Shortcut, seq.Command)
 	}
 	// Later wins: the user's ⌘E takes over from the default find with
 	// the selection.

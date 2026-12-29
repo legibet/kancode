@@ -24,13 +24,11 @@ import (
 	"github.com/legibet/kancode/internal/jsonc"
 )
 
-// Binding runs Command, with Args, for Shortcut while When holds.
+// Binding runs Command for Shortcut while When holds.
 type Binding struct {
 	Shortcut Shortcut
 	Command  string
 	When     When
-	// Args is the binding's "args" as written, nil when it has none.
-	Args json.RawMessage
 }
 
 // Keymap is the bindings in force: KanCode's defaults, then the user's.
@@ -227,7 +225,7 @@ func (w Warning) String() string {
 // Load returns the keymap of KanCode's defaults with the user's
 // keybindings.json applied, and what was wrong with it. The file is a
 // JSON array, with comments and trailing commas, of VS Code's entries:
-// {"key", "command", "when", "args"}. A command starting with "-"
+// {"key", "command", "when"}. A command starting with "-"
 // removes the default bindings of that command, and of that key when the
 // entry has one. Entries whose command neither known nor EditorCommand
 // knows, whose key is not one ParseShortcut reads, or whose when clause
@@ -292,7 +290,7 @@ func Load(data []byte, known func(command string) bool) (*Keymap, []Warning) {
 			warn("when %q: %v", e.When, err)
 			continue
 		}
-		added = append(added, Binding{Shortcut: sc, Command: command, When: w, Args: e.Args})
+		added = append(added, Binding{Shortcut: sc, Command: command, When: w})
 	}
 
 	km := &Keymap{bindings: make([]Binding, 0, len(defaults)+len(added))}
@@ -317,10 +315,9 @@ func Load(data []byte, known func(command string) bool) (*Keymap, []Warning) {
 
 // entry is an entry of keybindings.json.
 type entry struct {
-	Key     string          `json:"key"`
-	Command string          `json:"command"`
-	When    string          `json:"when"`
-	Args    json.RawMessage `json:"args"`
+	Key     string `json:"key"`
+	Command string `json:"command"`
+	When    string `json:"when"`
 	line    int
 }
 
