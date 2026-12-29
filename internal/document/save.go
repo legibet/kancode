@@ -279,7 +279,7 @@ func createFile(path string, data []byte) error {
 		os.Remove(path)
 		return err
 	}
-	return syncDir(filepath.Dir(path))
+	return nil
 }
 
 // replaceFile replaces the file at path, which info describes, with data.
@@ -320,7 +320,7 @@ func replaceFile(path string, info fs.FileInfo, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
-	return syncDir(filepath.Dir(path))
+	return nil
 }
 
 // adopt gives the temporary file f the owner and permission bits of the

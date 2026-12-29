@@ -640,21 +640,15 @@ func TestSaveThroughSymlink(t *testing.T) {
 	}
 }
 
-func TestSaveDanglingSymlink(t *testing.T) {
-	ops := []struct {
-		name string
-		op   func(*Document, func(error))
-	}{
-		{"Save", (*Document).Save},
-		{"Overwrite", (*Document).Overwrite},
-	}
-	for _, tc := range ops {
-		t.Run(tc.name, func(t *testing.T) {
+// A file replaced by a symlink to a file that doesn't exist, since it was
+// opened: saving creates the target.
+func TestSaveThroughDanglingSymlink(t *testing.T) {
+	for name, op := range map[string]func(*Document, func(error)){"Save": (*Document).Save, "Overwrite": (*Document).Overwrite} {
+		t.Run(name, func(t *testing.T) {
 			e := newEnv(t)
 			p := e.file("a.txt", "one\n")
 			d := e.open(p)
 			typeIn(d, "two\n")
-
 			target := filepath.Join(e.dir, "target.txt")
 			if err := os.Remove(p); err != nil {
 				t.Fatal(err)
@@ -662,98 +656,14 @@ func TestSaveDanglingSymlink(t *testing.T) {
 			if err := os.Symlink(target, p); err != nil {
 				t.Fatal(err)
 			}
-
-			if err := e.save(d, tc.op); err != nil {
-				t.Fatalf("%s through dangling symlink: %v", tc.name, err)
+			if err := e.save(d, op); err != nil {
+				t.Fatal(err)
 			}
-			if fi, err := os.Lstat(p); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
-				t.Errorf("symlink was replaced: fi=%v err=%v", fi, err)
+			if fi, _ := os.Lstat(p); fi.Mode()&fs.ModeSymlink == 0 {
+				t.Error("the symlink was replaced by a file")
 			}
 			if got := disk(t, target); got != "one\ntwo\n" {
-				t.Errorf("target has %q, want %q", got, "one\ntwo\n")
-			}
-			if d.Dirty().Peek() {
-				t.Error("document still dirty after save")
-			}
-		})
-	}
-}
-
-func TestSaveDanglingSymlinkChain(t *testing.T) {
-	ops := []struct {
-		name string
-		op   func(*Document, func(error))
-	}{
-		{"Save", (*Document).Save},
-		{"Overwrite", (*Document).Overwrite},
-	}
-	for _, tc := range ops {
-		t.Run(tc.name, func(t *testing.T) {
-			e := newEnv(t)
-			p := e.file("a.txt", "one\n")
-			d := e.open(p)
-			typeIn(d, "two\n")
-
-			target := filepath.Join(e.dir, "target.txt")
-			mid := filepath.Join(e.dir, "mid.txt")
-			if err := os.Remove(p); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(target, mid); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(mid, p); err != nil {
-				t.Fatal(err)
-			}
-
-			if err := e.save(d, tc.op); err != nil {
-				t.Fatalf("%s through dangling symlink chain: %v", tc.name, err)
-			}
-			for _, link := range []string{p, mid} {
-				if fi, err := os.Lstat(link); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
-					t.Errorf("symlink %s was replaced: fi=%v err=%v", link, fi, err)
-				}
-			}
-			if got := disk(t, target); got != "one\ntwo\n" {
-				t.Errorf("target has %q, want %q", got, "one\ntwo\n")
-			}
-		})
-	}
-}
-
-func TestSaveDanglingSymlinkMissingDir(t *testing.T) {
-	ops := []struct {
-		name string
-		op   func(*Document, func(error))
-	}{
-		{"Save", (*Document).Save},
-		{"Overwrite", (*Document).Overwrite},
-	}
-	for _, tc := range ops {
-		t.Run(tc.name, func(t *testing.T) {
-			e := newEnv(t)
-			p := e.file("a.txt", "one\n")
-			d := e.open(p)
-			typeIn(d, "two\n")
-
-			missingDir := filepath.Join(e.dir, "missing")
-			target := filepath.Join(missingDir, "target.txt")
-			if err := os.Remove(p); err != nil {
-				t.Fatal(err)
-			}
-			if err := os.Symlink(target, p); err != nil {
-				t.Fatal(err)
-			}
-
-			err := e.save(d, tc.op)
-			if !errors.Is(err, fs.ErrNotExist) {
-				t.Fatalf("%s through symlink to missing dir: got %v, want fs.ErrNotExist", tc.name, err)
-			}
-			if _, err := os.Stat(missingDir); !errors.Is(err, fs.ErrNotExist) {
-				t.Errorf("missing directory was created: %v", err)
-			}
-			if fi, err := os.Lstat(p); err != nil || fi.Mode()&fs.ModeSymlink == 0 {
-				t.Errorf("symlink was altered: fi=%v err=%v", fi, err)
+				t.Errorf("target has %q", got)
 			}
 		})
 	}

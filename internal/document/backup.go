@@ -113,9 +113,8 @@ func writeBackup(path string, h backupHeader, text editor.Snapshot) error {
 	}
 	if err != nil {
 		os.Remove(f.Name())
-		return err
 	}
-	return syncDir(filepath.Dir(path))
+	return err
 }
 
 // backupName returns the name of the backup of the document keyed key.

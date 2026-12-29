@@ -746,9 +746,8 @@ func writeFileAtomic(path string, data []byte) error {
 	}
 	if err != nil {
 		_ = os.Remove(tmp)
-		return err
 	}
-	return syncDir(dir)
+	return err
 }
 
 func hashHex(b []byte) string {
