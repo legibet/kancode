@@ -5,6 +5,7 @@ package git
 import (
 	"context"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -94,7 +95,7 @@ func TestCancelKillsProcessGroup(t *testing.T) {
 					t.Fatal("the child survived the cancel")
 				}
 			}
-			if _, err := os.Stat(filepath.Join(r.GitDir, "index.lock")); !os.IsNotExist(err) {
+			if _, err := os.Stat(filepath.Join(r.GitDir, "index.lock")); !errors.Is(err, fs.ErrNotExist) {
 				t.Errorf("index.lock left behind: %v", err)
 			}
 		})

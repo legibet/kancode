@@ -353,7 +353,7 @@ func writeFiles(t *testing.T, files map[string]string) (root string, paths []str
 func collect(t *testing.T, m *Matcher, opts Options) (map[string][]string, Summary) {
 	t.Helper()
 	got := map[string][]string{}
-	sum, err := m.Search(context.Background(), opts, func(fm FileMatches) {
+	sum, err := m.Search(t.Context(), opts, func(fm FileMatches) {
 		got[fm.Path] = spans(fm.Matches)
 	})
 	if err != nil {
@@ -417,7 +417,7 @@ func TestSearch(t *testing.T) {
 
 func TestSearchCanceled(t *testing.T) {
 	root, paths := writeFiles(t, map[string]string{"a.txt": "needle"})
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	_, err := compile(t, Query{Pattern: "needle"}).Search(ctx, Options{Root: root, Paths: paths}, func(FileMatches) {})
 	if !errors.Is(err, context.Canceled) {
@@ -453,7 +453,7 @@ func BenchmarkSearch(b *testing.B) {
 			opts := Options{Root: root, Paths: paths, MaxResults: 1 << 30}
 			var n int
 			for b.Loop() {
-				sum, _ := m.Search(context.Background(), opts, func(FileMatches) {})
+				sum, _ := m.Search(b.Context(), opts, func(FileMatches) {})
 				n = sum.Matches
 			}
 			b.ReportMetric(float64(n), "matches")
