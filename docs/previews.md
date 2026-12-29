@@ -6,7 +6,7 @@ Implementation: `internal/preview` and `internal/app/previews.go`.
 
 - `.md` files open as source by default; preview renders natively with MyGo `ui/markdown`.
   - **Rejected**: full-WebView Markdown preview (spawns a WebKit process per preview tab).
-- **README HTML subset**: `internal/preview/readme.go` extends `ui/markdown` only for common README constructs (linked badges, centered images/headings, `<details>`); general HTML rendering is not added and scripts never execute.
+- **README HTML subset**: `internal/preview/readme.go` extends `ui/markdown` only for common README constructs (linked badges, centered images/headings, `<details>`); general HTML rendering is not added and scripts never execute. Links resolve to heading slugs first, then to HTML anchors (`<a id>`, `<a name>`).
 - **Image path boundary**: Relative image paths resolve only within the worktree (or the file's directory outside a project); HTTPS remote images are allowed (matching VS Code).
 - **Mermaid and MathJax**:
   - One process-wide, lazily created `ui.WebView` in a hidden window (`ui.WebView` closes with its owning window, so it cannot attach to a project window), destroyed after idling, marked Untrusted with network disabled, outputting SVG for native display.

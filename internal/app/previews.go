@@ -141,12 +141,12 @@ func (sess *Session) markdownView(t *Tab, doc *document.Document) {
 			t.wantFocus = false
 			md.AutoFocus(ui.FocusOptions{PreventScroll: true})
 		}
-		// A heading a link asked for shows once the preview has read it.
-		ui.Watch(func() int { return len(md.Headings().Get()) }, func(n, _ int) {
-			if t.mdReveal != "" && n > 0 && md.RevealHeading(t.mdReveal) {
-				t.mdReveal = ""
-			}
-		})
+		// The place a link asked for shows once the preview's views are made,
+		// as the batch making this one ends.
+		if name := t.mdReveal; name != "" {
+			t.mdReveal = ""
+			sess.win.ctx.Post(func() { md.RevealAnchor(name) })
+		}
 		// The preview beside an editor follows its caret.
 		if t.kind == tabMarkdown {
 			ui.Watch(func() int {

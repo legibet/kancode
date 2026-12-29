@@ -2,6 +2,7 @@ package preview
 
 import (
 	"html"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -519,7 +520,10 @@ func analyze(d *parser.Document, src string) analysis {
 		b := d.Block(j)
 		switch b.Kind {
 		case parser.Heading:
-			text := parser.PlainText(d.Inlines(j))
+			// Without its HTML, which the views don't show, as the <a id> of
+			// an anchor.
+			text := strings.TrimSpace(parser.PlainText(slices.DeleteFunc(slices.Clone(d.Inlines(j)),
+				func(n parser.Inline) bool { return n.Kind == parser.HTML })))
 			slug := markdown.Slug(text)
 			anchor := slug
 			for _, taken := seen[anchor]; taken; _, taken = seen[anchor] {

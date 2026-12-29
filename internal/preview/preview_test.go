@@ -401,7 +401,7 @@ func TestMarkdownPreview(t *testing.T) {
 		t.Errorf("opened URLs %v", tt.OpenedURLs())
 	}
 	hs := md.Headings().Peek()
-	if len(hs) != 2 || hs[1].Slug != "intro-1" || !md.RevealHeading("#intro-1") || md.RevealHeading("missing") {
+	if len(hs) != 2 || hs[1].Slug != "intro-1" || !md.RevealAnchor("#intro-1") || md.RevealAnchor("missing") {
 		t.Errorf("headings %+v", hs)
 	}
 
@@ -460,5 +460,44 @@ func TestMarkdownForgedBodyTag(t *testing.T) {
 	}, 800, 600)
 	if !tt.HasText("Inside the div") {
 		t.Errorf("doesn't show the region's Markdown: %q", tt.Texts())
+	}
+}
+
+// An HTML anchor shows nothing, neither in the text nor in the heading
+// that holds it, and links go to it as to a heading.
+func TestMarkdownHTMLAnchors(t *testing.T) {
+	renderer = newRenderService(func() (renderPage, error) { return nil, errors.New("no page in tests") })
+	filler := strings.Repeat("Filler.\n\n", 60)
+	src := "# Title\n\n" + filler + "<a id=\"start\"></a>\n\nBegin here.\n\n" + filler +
+		"## <a name=\"setup\"></a>Install\n\n" + filler
+	buf := editor.NewBuffer(src)
+	scroll := ui.NewScrollState()
+	var md *MarkdownPreview
+	tt := ui.NewTester(func() {
+		md = Markdown(MarkdownSource{Buffer: buf, Version: buf.Version, Path: filepath.Join(t.TempDir(), "a.md")},
+			MarkdownOptions{Scroll: scroll})
+		md.Style(s.Width(s.Fill), s.Height(s.Fill))
+	}, 800, 400)
+
+	if hs := md.Headings().Peek(); len(hs) != 2 || hs[1].Text != "Install" || hs[1].Slug != "install" {
+		t.Errorf("headings %+v", hs)
+	}
+	top := func(anchor string) float32 {
+		t.Helper()
+		if !md.RevealAnchor(anchor) {
+			t.Fatalf("no anchor %s", anchor)
+		}
+		tt.Advance(time.Second)
+		return ui.Untrack(scroll.Y)
+	}
+	start, install := top("#start"), top("#install")
+	if start <= 0 || install <= start {
+		t.Errorf("start at %v, install at %v", start, install)
+	}
+	if setup := top("#setup"); setup != install {
+		t.Errorf("setup at %v, its heading at %v", setup, install)
+	}
+	if md.RevealAnchor("#missing") {
+		t.Error("found a missing anchor")
 	}
 }

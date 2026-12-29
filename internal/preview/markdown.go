@@ -40,7 +40,7 @@ type MarkdownOptions struct {
 	// OnOpen opens a file inside the worktree that the document links to,
 	// as another Markdown document, given its path and the link's
 	// fragment ("install" of "guide.md#install"), which the app shows
-	// with RevealHeading. Links to the web open in the browser, links
+	// with RevealAnchor. Links to the web open in the browser, links
 	// within the document scroll it.
 	OnOpen func(path, fragment string)
 	// OnScroll is told where the user scrolled the preview to, from 0 at
@@ -70,9 +70,10 @@ func (m *MarkdownPreview) Headings() ui.Reader[[]Heading] { return m.pv.headings
 // table), the preview scrolls to the block's start.
 func (m *MarkdownPreview) RevealLine(line int) { m.pv.revealLine(line) }
 
-// RevealHeading scrolls to the heading of slug, with or without its "#",
-// and reports whether the document has one.
-func (m *MarkdownPreview) RevealHeading(slug string) bool { return m.pv.revealAnchor(slug) }
+// RevealAnchor scrolls to the heading of the slug name, or the HTML anchor
+// (<a id="name">) of that name, with or without its "#", and reports
+// whether the document has one.
+func (m *MarkdownPreview) RevealAnchor(name string) bool { return m.pv.revealAnchor(name) }
 
 // preview is what a Markdown preview keeps.
 type preview struct {
@@ -441,7 +442,8 @@ func (pv *preview) follow(dest string) {
 	}
 }
 
-// revealAnchor scrolls to the heading of the slug name.
+// revealAnchor scrolls to the heading of the slug name, or the HTML
+// anchor of that name.
 func (pv *preview) revealAnchor(name string) bool {
 	name = strings.ToLower(strings.TrimPrefix(name, "#"))
 	if name == "" {
@@ -454,6 +456,13 @@ func (pv *preview) revealAnchor(name string) bool {
 	for _, h := range pv.headings.Peek() {
 		if h.Slug == name {
 			pv.revealLine(h.Line)
+			return true
+		}
+	}
+	// The views find the HTML anchors of their sections.
+	for _, sec := range pv.sections.Peek() {
+		if sec.view != nil && sec.view.ScrollToAnchor(name) {
+			pv.quiet()
 			return true
 		}
 	}
@@ -470,9 +479,12 @@ func (pv *preview) revealLine(line int) {
 	if k >= len(secs) || secs[k].view == nil {
 		return
 	}
-	pv.quietUntil = pv.c.Now().Add(600 * time.Millisecond)
+	pv.quiet()
 	secs[k].view.ScrollToAnchor(lineAnchor + strconv.Itoa(max(0, line-secs[k].line)))
 }
+
+// quiet keeps OnScroll from being told of the scroll the app asked for.
+func (pv *preview) quiet() { pv.quietUntil = pv.c.Now().Add(600 * time.Millisecond) }
 
 // lineAnchor names a line of a section's source, from 0, for its view to
 // scroll to (anchorBlock): no heading's slug has a colon.

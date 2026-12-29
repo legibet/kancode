@@ -50,7 +50,7 @@ type Tab struct {
 	// Markdown: a text tab shows its preview in place of the editor while
 	// mdPreview is set; a tabMarkdown follows the caret of the editor of
 	// its document beside it (sourceOf), and scrolls to the heading
-	// mdReveal names.
+	// or HTML anchor mdReveal names.
 	mdPreview *ui.Signal[bool]
 	mdScroll  *ui.ScrollState
 	mdReveal  string
