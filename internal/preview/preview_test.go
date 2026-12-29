@@ -188,6 +188,81 @@ func TestBlockingFeatures(t *testing.T) {
 	}
 }
 
+func TestDecodeRenderOutputs(t *testing.T) {
+	got, err := decodeRenderOutputs(nil)
+	if err != nil || got != nil {
+		t.Fatalf("nil: got (%v, %v), want (nil, nil)", got, err)
+	}
+
+	got, err = decodeRenderOutputs([]any{})
+	if err != nil || len(got) != 0 {
+		t.Fatalf("empty: got (%v, %v), want empty slice", got, err)
+	}
+
+	raw := []any{
+		map[string]any{
+			"svg":     `<svg viewBox="0 -800 2000 1000"></svg>`,
+			"viewBox": []any{float64(0), float64(-800), float64(2000), float64(1000)},
+		},
+		map[string]any{
+			"err": "Parse error",
+		},
+		map[string]any{
+			"svg":     "<svg></svg>",
+			"viewBox": []any{float64(0), float64(0), nil, float64(10)},
+		},
+		map[string]any{
+			"svg":     nil,
+			"viewBox": nil,
+			"err":     nil,
+		},
+	}
+	got, err = decodeRenderOutputs(raw)
+	if err != nil {
+		t.Fatalf("valid batch failed: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("len = %d, want 4", len(got))
+	}
+	if got[0].SVG != `<svg viewBox="0 -800 2000 1000"></svg>` || !slices.Equal(got[0].ViewBox, []float64{0, -800, 2000, 1000}) || got[0].Err != "" {
+		t.Errorf("got[0] = %+v", got[0])
+	}
+	if got[1].Err != "Parse error" || got[1].SVG != "" || got[1].ViewBox != nil {
+		t.Errorf("got[1] = %+v", got[1])
+	}
+	if got[2].SVG != "<svg></svg>" || !slices.Equal(got[2].ViewBox, []float64{0, 0, 0, 10}) {
+		t.Errorf("got[2] = %+v", got[2])
+	}
+	if r := renderMermaid.result(got[2]); r.err == nil || r.err.Error() != "the SVG has no size" {
+		t.Errorf("null viewBox dimension result = %+v", r)
+	}
+	if got[3].SVG != "" || got[3].ViewBox != nil || got[3].Err != "" {
+		t.Errorf("got[3] = %+v", got[3])
+	}
+
+	malformed := []struct {
+		name string
+		raw  any
+		want string
+	}{
+		{"non-slice", map[string]any{}, "want array"},
+		{"string", "bad", "want array"},
+		{"nil element", []any{nil}, "want object"},
+		{"non-object element", []any{"bad"}, "want object"},
+		{"non-string svg", []any{map[string]any{"svg": float64(123)}}, "svg"},
+		{"non-string err", []any{map[string]any{"err": true}}, "err"},
+		{"non-slice viewBox", []any{map[string]any{"viewBox": "0 0 10 10"}}, "viewBox"},
+		{"non-number viewBox item", []any{map[string]any{"viewBox": []any{float64(0), "bad"}}}, "viewBox[1]"},
+	}
+	for _, tc := range malformed {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := decodeRenderOutputs(tc.raw); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("decodeRenderOutputs(%#v) err = %v, want substring %q", tc.raw, err, tc.want)
+			}
+		})
+	}
+}
+
 // fakePage renders sources as small SVGs, counting what it renders.
 type fakePage struct {
 	jobs   *atomic.Int32

@@ -402,14 +402,60 @@ func (p *webPage) render(ctx context.Context, jobs []renderJob) ([]renderOutput,
 	if err != nil {
 		return nil, err
 	}
-	// EvalContext decodes into any: encode again for the typed answer.
-	b, err := json.Marshal(raw)
-	if err != nil {
-		return nil, err
+	return decodeRenderOutputs(raw)
+}
+
+// decodeRenderOutputs converts the JSON-decoded value returned by EvalContext
+// into typed render outputs without marshaling and unmarshaling again.
+func decodeRenderOutputs(raw any) ([]renderOutput, error) {
+	if raw == nil {
+		return nil, nil
 	}
-	var outs []renderOutput
-	err = json.Unmarshal(b, &outs)
-	return outs, err
+	items, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("renderer returned %T, want array", raw)
+	}
+	outs := make([]renderOutput, len(items))
+	for i, item := range items {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("renderer output %d is %T, want object", i, item)
+		}
+		var out renderOutput
+		if v := m["svg"]; v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("renderer output %d svg is %T, want string", i, v)
+			}
+			out.SVG = s
+		}
+		if v := m["err"]; v != nil {
+			s, ok := v.(string)
+			if !ok {
+				return nil, fmt.Errorf("renderer output %d err is %T, want string", i, v)
+			}
+			out.Err = s
+		}
+		if v := m["viewBox"]; v != nil {
+			vb, ok := v.([]any)
+			if !ok {
+				return nil, fmt.Errorf("renderer output %d viewBox is %T, want array", i, v)
+			}
+			out.ViewBox = make([]float64, len(vb))
+			for j, n := range vb {
+				if n == nil {
+					continue
+				}
+				f, ok := n.(float64)
+				if !ok {
+					return nil, fmt.Errorf("renderer output %d viewBox[%d] is %T, want number", i, j, n)
+				}
+				out.ViewBox[j] = f
+			}
+		}
+		outs[i] = out
+	}
+	return outs, nil
 }
 
 func (p *webPage) close() { p.win.Destroy() }
