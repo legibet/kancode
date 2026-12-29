@@ -177,8 +177,8 @@ func (w *Window) load(dir string, repo *git.Repo) {
 	w.switchGen++
 	w.worktreesGen++
 	w.quick.close(false)
-	old, had := w.sessions, w.root != ""
-	if had {
+	old := w.sessions
+	if w.root != "" {
 		// Used until now: the project left comes first among the others.
 		w.used = time.Now()
 		w.app.remember(w)
@@ -194,13 +194,9 @@ func (w *Window) load(dir string, repo *git.Repo) {
 	w.bare = false
 	w.worktrees.Set(nil)
 	w.worktreesErr.Set(nil)
-	// Read before the state is saved, which may drop the projects used
-	// longest ago. The sidebar of a project never opened stays as it is.
+	// The sidebar of a project never opened stays as it is.
 	if sp := w.app.state.Projects[w.projectKey()]; sp != nil {
 		w.applySaved(sp)
-	}
-	if had {
-		w.app.saveState()
 	}
 	first := newSession(w, w.root, repo)
 	w.sessions[w.root] = first

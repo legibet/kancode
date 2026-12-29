@@ -59,28 +59,47 @@ func (a *App) whenRestored(fn func()) {
 // showUnclaimed opens in tabs the unclaimed documents of the session's
 // files, and untitled ones in the first session that asks.
 func (sess *Session) showUnclaimed() {
-	a := sess.win.app
+	sess.win.app.whenRestored(func() {
+		if sess.ctx.Err() == nil {
+			sess.claim(func(path string) bool { return path == "" || within(sess.root, path) })
+		}
+	})
+}
+
+// showLeftUnclaimed opens in the window used last, as a file no open
+// project holds, the unclaimed documents no session is to show, once the
+// app has started: their projects or tabs did not come back, and nothing
+// else would tell of their unsaved changes.
+func (a *App) showLeftUnclaimed() {
 	a.whenRestored(func() {
-		if sess.ctx.Err() != nil {
+		if a.focused == nil {
 			return
 		}
-		rest := a.unclaimed[:0]
-		for _, doc := range a.unclaimed {
-			if !doc.Dirty().Peek() {
-				// Saved or reverted meanwhile, in a window of a folder
-				// holding the file, and maybe closed since.
-				continue
-			}
-			p := doc.Path().Peek()
-			if p != "" && !within(sess.root, p) {
-				rest = append(rest, doc)
-				continue
-			}
-			doc.Retain()
-			sess.addDocTab(doc, openOptions{})
-		}
-		a.unclaimed = rest
+		a.focused.session.Peek().claim(func(path string) bool {
+			return !slices.ContainsFunc(a.windows, func(w *Window) bool { return w.willRestore(path) })
+		})
 	})
+}
+
+// claim opens in tabs the unclaimed documents whose path, "" for an
+// untitled one, mine accepts.
+func (sess *Session) claim(mine func(path string) bool) {
+	a := sess.win.app
+	rest := a.unclaimed[:0]
+	for _, doc := range a.unclaimed {
+		if !doc.Dirty().Peek() {
+			// Saved or reverted meanwhile, in a window of a folder
+			// holding the file, and maybe closed since.
+			continue
+		}
+		if !mine(doc.Path().Peek()) {
+			rest = append(rest, doc)
+			continue
+		}
+		doc.Retain()
+		sess.addDocTab(doc, openOptions{})
+	}
+	a.unclaimed = rest
 }
 
 // openFile shows path in a tab: the group's tab of it if there is one,

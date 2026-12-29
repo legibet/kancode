@@ -164,11 +164,10 @@ func newWindow(a *App, slot int) *Window {
 			return
 		}
 		w.confirmClose(e)
-		// Remembered as it closes. As the app quits, it saves the state
-		// of every window at once.
+		// Remembered as it closes: once closed, it is not among the windows
+		// whose state is saved.
 		if !e.DefaultPrevented() && !a.quitting {
 			a.remember(w)
-			a.saveState()
 		}
 	})
 	w.native.OnClosed(func() {
@@ -210,6 +209,14 @@ func (w *Window) view() {
 	root := c.Root().Focusable().FocusRing(false).OnKey(w.onKey)
 	root.AutoFocus(ui.FocusOptions{PreventScroll: true})
 	w.rootEl = root
+	// The state saved follows the tabs of the session shown.
+	ui.Effect(func() {
+		for _, g := range w.session.Get().groups.Get() {
+			g.tabs.Get()
+			g.sel.Get()
+		}
+		w.app.saveSoon()
+	})
 	// The quick input, a commit's card and popovers are layers of their
 	// own, outside the root, which keep the focus while it is in them.
 	// Anywhere else it is nowhere, as once a layer closes whose opener is

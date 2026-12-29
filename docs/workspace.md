@@ -31,4 +31,9 @@ Implementation: `internal/app/{window,project,session,state,cli}.go` and `resour
 
 - Opening a file never promotes its parent directory into a project (matching VS Code) and never opens an unopened repository. Files route to an open window owning their repository or plain folder; otherwise they open in the most recently used window without changing its project, or in a projectless window if none exists. When multiple paths open together, open directories first so sibling files land in them.
   - **Rejected**: opening a lone file's parent directory as a project when no window is open (opening a file under `~` or `/` would scan and watch the entire home directory or disk continuously).
-- Non-empty projectless windows persist their tabs in `State.json` because Hot Exit backups only restore into a restored tab or an owning project session.
+- Non-empty projectless windows persist their tabs in `State.json`, as no project keeps them.
+
+## Saving the State
+
+- `State.json` is saved on quit and one second after tabs or windows stop changing, so a crash loses little of the layout. While the previous run's windows are still reopening, it is not saved, which would drop those still to come.
+  - **Rejected**: `fsync`, a backup copy, or a background writer for `State.json`. It holds only layout; unsaved text lives in Hot Exit backups, which are synced to disk.

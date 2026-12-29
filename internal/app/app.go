@@ -57,7 +57,8 @@ type App struct {
 	// replacement could not save as its window closed.
 	unclaimed []*document.Document
 
-	state *savedState
+	state     *savedState
+	saveTimer *time.Timer // of saveSoon
 	// codeSize is the code's font size, settings.json's zoomed, which the
 	// breakpoint of the diffs' automatic layout grows with.
 	codeSize    *ui.Signal[float32]
@@ -119,18 +120,6 @@ func Run() {
 	// windows close, and comes back as it starts.
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		a.quitting = true
-		a.state.Windows = nil
-		for _, w := range a.windows {
-			if w.root != "" {
-				a.remember(w)
-				a.state.Windows = append(a.state.Windows, savedOpen{Slot: w.slot, Project: w.projectKey()})
-			} else if s := w.session.Peek().snapshot(); len(s.Groups) > 0 {
-				// A window without a project keeps its tabs itself.
-				a.state.Windows = append(a.state.Windows, savedOpen{Slot: w.slot, Session: s})
-			}
-		}
-		a.state.TimelineHideLocal = a.timelineHideLocal.Peek()
-		a.state.TimelineHideGit = a.timelineHideGit.Peek()
 		a.saveState()
 		a.history.Flush()
 		if err := a.docs.Flush(); err != nil {
@@ -175,6 +164,7 @@ func Run() {
 			if len(a.windows) == 0 {
 				a.openEmpty()
 			}
+			a.showLeftUnclaimed()
 			// What keybindings.json and settings.json had wrong as the app
 			// started shows once its windows are there.
 			a.warnKeymap(a.keymapProblems)
@@ -534,6 +524,7 @@ func (a *App) windowClosed(w *Window) {
 		a.focused = nil
 	}
 	a.windows = slices.DeleteFunc(a.windows, func(x *Window) bool { return x == w })
+	a.saveSoon()
 	if !a.quitting && a.windowless() {
 		a.noWindows()
 	}

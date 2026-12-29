@@ -27,7 +27,9 @@ import (
 // quits open again as it starts, each where it was: MyGo keeps a window's
 // place by its number (WindowOptions.StateKey), not by its project, as a
 // window shows one project after another. So do the windows without a
-// project that have tabs, which they keep themselves. Unsaved changes
+// project that have tabs, which they keep themselves. After a crash they
+// open as they were shortly before, as the state is also saved once the
+// tabs and windows stop changing (saveSoon). Unsaved changes
 // come back from Hot Exit's backups, into the tabs restored. Terminals
 // and compare targets are not kept (docs/git-and-diff.md), but the targets used
 // lately are, for the compare menu to offer again.
@@ -37,14 +39,14 @@ import (
 const maxProjects = 50
 
 type savedState struct {
-	Windows           []savedOpen              `json:"windows"`                     // the windows open as the app quit
+	Windows           []savedOpen              `json:"windows"`                     // the windows open
 	Projects          map[string]*savedProject `json:"projects"`                    // by projectKey
 	FontZoom          int                      `json:"fontZoom"`                    // points the code's font is off settings.json's (zoomCode)
 	TimelineHideLocal bool                     `json:"timelineHideLocal,omitempty"` // hide Local History in Timeline
 	TimelineHideGit   bool                     `json:"timelineHideGit,omitempty"`   // hide Git History in Timeline
 }
 
-// savedOpen is a window open as the app quit: its number, and its
+// savedOpen is a window open as the state was saved: its number, and its
 // project, or without one its tabs.
 type savedOpen struct {
 	Slot    int           `json:"slot"`
@@ -105,8 +107,7 @@ func (d *savedDiff) spec() diffSpec {
 
 func stateFile() string { return userFile("State.json") }
 
-// loadState reads what the app saved as it last quit; nothing if it
-// can't.
+// loadState reads what the app saved last; nothing if it can't.
 func loadState() *savedState {
 	st := &savedState{Projects: map[string]*savedProject{}}
 	data, err := os.ReadFile(stateFile())
@@ -122,10 +123,44 @@ func loadState() *savedState {
 	return st
 }
 
-// saveState writes the state, keeping the projects used last, and
-// those of the windows open or being restored, whatever their age.
+// saveDelay is how long the tabs and windows stay as they are before the
+// state is saved.
+const saveDelay = time.Second
+
+// saveSoon saves the state once the tabs and windows stop changing.
+func (a *App) saveSoon() {
+	if a.saveTimer != nil {
+		a.saveTimer.Reset(saveDelay)
+		return
+	}
+	a.saveTimer = time.AfterFunc(saveDelay, func() {
+		mygo.RunOnMain(func() {
+			// While the windows of the last run open again, the state
+			// saved then has those still to come.
+			if !a.quitting && len(a.restoring) == 0 {
+				a.saveState()
+			}
+		})
+	})
+}
+
+// saveState writes the state of the windows open, and of the projects
+// used last, keeping those of the windows open or being restored whatever
+// their age.
 func (a *App) saveState() {
 	st := a.state
+	st.Windows = nil
+	for _, w := range a.windows {
+		if w.root != "" {
+			a.remember(w)
+			st.Windows = append(st.Windows, savedOpen{Slot: w.slot, Project: w.projectKey()})
+		} else if s := w.session.Peek().snapshot(); len(s.Groups) > 0 {
+			// A window without a project keeps its tabs itself.
+			st.Windows = append(st.Windows, savedOpen{Slot: w.slot, Session: s})
+		}
+	}
+	st.TimelineHideLocal = a.timelineHideLocal.Peek()
+	st.TimelineHideGit = a.timelineHideGit.Peek()
 	if len(st.Projects) > maxProjects {
 		keep := map[string]bool{}
 		for k := range a.restoring {
@@ -258,6 +293,28 @@ func (w *Window) startSession(sess *Session) {
 		return
 	}
 	sess.showUnclaimed()
+}
+
+// willRestore reports whether a session of w still to be restored, or of
+// a worktree not shown yet, will show the unsaved changes of the file at
+// path: in a tab saved, or as a file of its worktree.
+func (w *Window) willRestore(path string) bool {
+	shows := func(root string, s *savedSession) bool {
+		return within(root, path) || slices.ContainsFunc(s.Groups, func(g savedGroup) bool {
+			return slices.ContainsFunc(g.Tabs, func(t savedTab) bool { return t.Path == path })
+		})
+	}
+	for root, s := range w.saved {
+		if shows(root, s) {
+			return true
+		}
+	}
+	for root, sess := range w.sessions {
+		if sess.restoring != nil && shows(root, sess.restoring) {
+			return true
+		}
+	}
+	return false
 }
 
 func (sess *Session) snapshot() *savedSession {

@@ -9,6 +9,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+	"github.com/legibet/kancode/internal/document"
 	"github.com/legibet/kancode/internal/git"
 )
 
@@ -36,6 +39,48 @@ func TestSnapshotWhileRestoring(t *testing.T) {
 	wait(t, sess, func() bool { return len(sess.groups.Peek()[0].tabs.Peek()) == 1 })
 	if got := tabs(sess.snapshot()); len(got) != 1 || got[0].Path != p {
 		t.Fatalf("snapshot once restored has tabs %+v, want main.go", got)
+	}
+}
+
+// As the app starts, the unsaved changes no session is to show open in the
+// window used last; those a session not restored yet will show wait for it.
+func TestShowLeftUnclaimed(t *testing.T) {
+	sess := testSession(t)
+	w := sess.win
+	a := w.app
+	w.session = ui.NewSignal(sess)
+	a.focused = w
+
+	dir, worktree := t.TempDir(), t.TempDir()
+	loose, inTab, inWorktree := filepath.Join(dir, "loose.txt"), filepath.Join(dir, "tab.txt"), filepath.Join(worktree, "a.txt")
+	for _, p := range []*string{&loose, &inTab, &inWorktree} {
+		if err := os.WriteFile(*p, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a.docs.Open(*p, func(doc *document.Document, err error) {
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			*p = doc.Path().Peek()
+			doc.Buffer().Edit(editor.Edit{Text: "draft"})
+			doc.Touch()
+			a.unclaimed = append(a.unclaimed, doc)
+		})
+	}
+	wait(t, sess, func() bool { return len(a.unclaimed) == 3 })
+	w.saved = map[string]*savedSession{
+		filepath.Dir(inWorktree): {Groups: []savedGroup{{Tabs: []savedTab{{Path: inTab}}}}},
+	}
+
+	a.showLeftUnclaimed()
+	var shown []string
+	sess.eachTab(func(tab *Tab) { shown = append(shown, tab.path) })
+	if !slices.Equal(shown, []string{loose}) {
+		t.Errorf("shown %q, want %q", shown, loose)
+	}
+	if len(a.unclaimed) != 2 {
+		t.Errorf("%d documents wait for their sessions, want 2", len(a.unclaimed))
 	}
 }
 

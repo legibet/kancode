@@ -29,6 +29,7 @@ Implementation: `internal/document`, `internal/localhistory`, and `internal/app/
 ## Hot Exit
 
 - Closing the last window on Windows and Linux exits via Hot Exit without prompting (`files.hotExit: onExit`). On macOS, closing a window leaves the app running, so closing a window still prompts.
+- Backups restore into the tab or project session that owns them. At startup, those left without one (a project that no longer opens, or a crash before `State.json` was saved) open in the most recently used window, so unsaved changes never stay out of sight.
 
 ## Local History and Timeline
 
