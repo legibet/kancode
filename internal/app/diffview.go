@@ -430,53 +430,7 @@ func (sess *Session) loadDiff(d *diffTab) {
 	}
 	// A refresh while this load runs compares HEAD with the one it reads.
 	d.headOID = head
-	if spec.kind == diffLocalHistory {
-		hist := sess.win.app.history
-		go func() {
-			var old, cur *git.Content
-			var err error
-			if data, _, rerr := hist.Read(abs, spec.entryID); rerr != nil {
-				err = rerr
-			} else {
-				old = &git.Content{OID: spec.entryID, Data: data}
-			}
-			if err == nil && spec.newEntryID != "" {
-				if data, _, rerr := hist.Read(abs, spec.newEntryID); rerr != nil {
-					err = rerr
-				} else {
-					cur = &git.Content{OID: spec.newEntryID, Data: data}
-				}
-			}
-			onDisk := isFile(abs)
-			var wt worktreeSide
-			if cur == nil {
-				if fi, serr := os.Lstat(abs); serr == nil {
-					switch {
-					case fi.Mode()&os.ModeSymlink != 0:
-						target, _ := os.Readlink(abs)
-						wt.link = &target
-					case fi.IsDir():
-						wt.submodule = true
-					}
-				}
-			}
-			sess.win.native.Update(func() {
-				if d.gen != gen || d.closed {
-					return
-				}
-				d.loading.Set(false)
-				d.onDisk.Set(onDisk)
-				d.note.Set("")
-				if err != nil {
-					d.note.Set("Can't read local history entry: " + err.Error())
-					d.loaded.Set(true)
-					return
-				}
-				sess.showDiffSides(d, abs, old, cur, wt)
-			})
-		}()
-		return
-	}
+	hist := sess.win.app.history
 	go func() {
 		ctx := sess.ctx
 		read := func(rev, p string) (*git.Content, error) {
@@ -495,6 +449,19 @@ func (sess *Session) loadDiff(d *diffTab) {
 		var old, cur *git.Content // cur is nil for the worktree's document
 		var err error
 		switch spec.kind {
+		case diffLocalHistory:
+			if data, _, rerr := hist.Read(abs, spec.entryID); rerr != nil {
+				err = rerr
+			} else {
+				old = &git.Content{OID: spec.entryID, Data: data}
+			}
+			if err == nil && spec.newEntryID != "" {
+				if data, _, rerr := hist.Read(abs, spec.newEntryID); rerr != nil {
+					err = rerr
+				} else {
+					cur = &git.Content{OID: spec.newEntryID, Data: data}
+				}
+			}
 		case diffUnstaged:
 			old, err = read("", spec.path)
 		case diffStaged:
@@ -525,7 +492,7 @@ func (sess *Session) loadDiff(d *diffTab) {
 		onDisk := isFile(abs)
 		var wt worktreeSide
 		if cur == nil {
-			if fi, err := os.Lstat(abs); err == nil {
+			if fi, serr := os.Lstat(abs); serr == nil {
 				switch {
 				case fi.Mode()&os.ModeSymlink != 0:
 					target, _ := os.Readlink(abs)
@@ -543,7 +510,11 @@ func (sess *Session) loadDiff(d *diffTab) {
 			d.onDisk.Set(onDisk)
 			d.note.Set("")
 			if err != nil {
-				d.note.Set("Can't read the file from Git: " + err.Error())
+				prefix := "Can't read the file from Git: "
+				if spec.kind == diffLocalHistory {
+					prefix = "Can't read local history entry: "
+				}
+				d.note.Set(prefix + err.Error())
 				d.loaded.Set(true)
 				return
 			}
