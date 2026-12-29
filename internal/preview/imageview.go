@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -24,17 +25,27 @@ type Image struct {
 	Key string
 	// Load reads its bytes, on a goroutine of its own.
 	Load func() ([]byte, error)
+
+	// file is set by ImageFile so loadPicture resolves fileKey off the
+	// main thread; rev distinguishes reloads of the same path.
+	file string
+	rev  uint64
 }
 
-// ImageFile returns the image in the file at path, keyed by its size and
-// modification time: the app makes it again as the file changes, and the
-// viewer shows the new picture.
+var nextImageRev atomic.Uint64
+
+// ImageFile returns the image in the file at path: its size and
+// modification time are read off the main thread when loaded, so the
+// app makes it again as the file changes and only changed files are
+// decoded again.
 func ImageFile(path string) Image {
-	key, err := fileKey(path)
-	if err != nil {
-		key = path
+	return Image{
+		Name: filepath.Base(path),
+		Key:  "file:" + path,
+		Load: func() ([]byte, error) { return readImageFile(path) },
+		file: path,
+		rev:  nextImageRev.Add(1),
 	}
-	return Image{Name: filepath.Base(path), Key: "file:" + key, Load: func() ([]byte, error) { return readImageFile(path) }}
 }
 
 // ImageViewerOptions are what an image viewer tells the app.
@@ -120,10 +131,18 @@ func loadPicture(img func() *Image) *ui.Async[*shownPicture] {
 		if im == nil {
 			return &shownPicture{}, nil
 		}
-		pic, err := pictures.load(im.Key+"\x00"+itoa(viewerSide), im.Name, viewerSide, im.Load)
+		key := im.Key
+		if im.file != "" {
+			fk, err := fileKey(im.file)
+			if err != nil {
+				fk = im.file
+			}
+			key = "file:" + fk
+		}
+		pic, err := pictures.load(key+"\x00"+itoa(viewerSide), im.Name, viewerSide, im.Load)
 		return &shownPicture{pic: pic, err: err}, nil
 	}, func(a, b *Image) bool {
-		return a == nil && b == nil || a != nil && b != nil && a.Key == b.Key
+		return a == nil && b == nil || a != nil && b != nil && a.Key == b.Key && a.rev == b.rev
 	})
 }
 

@@ -36,6 +36,7 @@ type Session struct {
 	watchStale *ui.Signal[bool]        // a watch failed: changes may be missed
 	gitBusy    bool
 	gitAgain   bool
+	activeCtx  context.Context    // child of ctx while active; cancelled on deactivate
 	stopWatch  context.CancelFunc // while shown
 
 	// The Git panel's state.

@@ -20,9 +20,13 @@ func settingsFile() string { return userFile("settings.json") }
 // can't use, or the file it can't read. It also returns the version of
 // the file it read.
 func loadSettings() (settings.Settings, []string, fileStamp) {
+	return loadSettingsFrom(settingsFile())
+}
+
+func loadSettingsFrom(path string) (settings.Settings, []string, fileStamp) {
 	// The version first: a write after it makes the next check read again.
-	stamp := stampOf(settingsFile())
-	data, err := os.ReadFile(settingsFile())
+	stamp := stampOf(path)
+	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return settings.Default(), []string{err.Error()}, stamp
 	}
@@ -30,19 +34,49 @@ func loadSettings() (settings.Settings, []string, fileStamp) {
 	return set, problems, stamp
 }
 
-// checkSettings reads settings.json again if it changed since it was
-// read.
+// checkSettings reads settings.json again off the main thread if it
+// changed since it was read. Overlapping checks coalesce so at most one
+// disk check runs at a time.
 func (a *App) checkSettings() {
-	if stampOf(settingsFile()) != a.settingsStamp {
-		a.reloadSettings()
+	if a.settingsChecking {
+		a.settingsCheckAgain = true
+		return
 	}
+	a.settingsChecking = true
+	path := settingsFile()
+	wantStamp := a.settingsStamp
+	gen := a.settingsGen
+	go func() {
+		changed := stampOf(path) != wantStamp
+		var set settings.Settings
+		var problems []string
+		var stamp fileStamp
+		if changed {
+			set, problems, stamp = loadSettingsFrom(path)
+		}
+		a.post(func() {
+			a.settingsChecking = false
+			if changed && gen == a.settingsGen && stamp != a.settingsStamp {
+				a.applySettings(set, problems, stamp)
+			}
+			if a.settingsCheckAgain {
+				a.settingsCheckAgain = false
+				a.checkSettings()
+			}
+		})
+	}()
 }
 
 // reloadSettings reads settings.json again and gives every editor, diff
 // and terminal its font, and the tabs what else changed. It tells what it
 // skipped.
 func (a *App) reloadSettings() {
+	a.settingsGen++
 	set, problems, stamp := loadSettings()
+	a.applySettings(set, problems, stamp)
+}
+
+func (a *App) applySettings(set settings.Settings, problems []string, stamp fileStamp) {
 	old := a.settings
 	a.settings, a.settingsStamp = set, stamp
 	if set.LocalHistoryEnabled != old.LocalHistoryEnabled {

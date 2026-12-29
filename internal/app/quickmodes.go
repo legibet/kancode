@@ -299,6 +299,11 @@ func parseLine(s string) (line, col int, ok bool) {
 // rescanFiles brings the session's file index up to date with the
 // directories the watcher hinted at, one scan at a time.
 func (sess *Session) rescanFiles(dirs ...string) {
+	ctx := sess.workCtx()
+	if ctx.Err() != nil {
+		sess.filesPending = nil
+		return
+	}
 	if slices.Contains(dirs, ".") || len(dirs) == 0 {
 		dirs = []string{"."}
 	}
@@ -314,9 +319,13 @@ func (sess *Session) rescanFiles(dirs ...string) {
 	sess.filesBusy = true
 	old := sess.files.Snapshot().Paths
 	go func() {
-		_ = sess.files.Rescan(sess.ctx, pending...)
+		_ = sess.files.Rescan(ctx, pending...)
 		sess.win.native.Update(func() {
 			sess.filesBusy = false
+			if ctx.Err() != nil {
+				sess.filesPending = nil
+				return
+			}
 			if pending == nil {
 				select {
 				case <-sess.filesTried:

@@ -34,13 +34,19 @@ type App struct {
 	// keymapStamp is the version of keybindings.json the keymap is of;
 	// keymapProblems is what it skipped as the app started, to tell once
 	// a window shows.
-	keymapStamp    fileStamp
-	keymapProblems []string
+	keymapStamp      fileStamp
+	keymapProblems   []string
+	keymapChecking   bool
+	keymapCheckAgain bool
+	keymapGen        int
 	// settings are settings.json's, of the version settingsStamp, with
 	// settingsProblems as keymapProblems.
-	settings         settings.Settings
-	settingsStamp    fileStamp
-	settingsProblems []string
+	settings           settings.Settings
+	settingsStamp      fileStamp
+	settingsProblems   []string
+	settingsChecking   bool
+	settingsCheckAgain bool
+	settingsGen        int
 	// launchFiles are the files the system opened the app with (OnOpenFiles)
 	// before it was ready.
 	launchFiles []string

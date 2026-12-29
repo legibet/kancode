@@ -50,10 +50,14 @@ func historyDir() string {
 // it skipped: entries it can't use, or the file it can't read. It also
 // returns the version of the file it read.
 func loadKeymap() (*keymap.Keymap, []string, fileStamp) {
+	return loadKeymapFrom(keybindingsFile())
+}
+
+func loadKeymapFrom(path string) (*keymap.Keymap, []string, fileStamp) {
 	known := func(id string) bool { return commands[id] != nil }
 	// The version first: a write after it makes the next check read again.
-	stamp := stampOf(keybindingsFile())
-	data, err := os.ReadFile(keybindingsFile())
+	stamp := stampOf(path)
+	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		km, _ := keymap.Load(nil, known)
 		return km, []string{err.Error()}, stamp
@@ -80,19 +84,49 @@ func stampOf(path string) fileStamp {
 	return fileStamp{info.ModTime().UnixNano(), info.Size()}
 }
 
-// checkKeymap reads keybindings.json again if it changed since it was
-// read, as when edited in another editor.
+// checkKeymap reads keybindings.json again off the main thread if it
+// changed since it was read, as when edited in another editor.
+// Overlapping checks coalesce so at most one disk check runs at a time.
 func (a *App) checkKeymap() {
-	if stampOf(keybindingsFile()) != a.keymapStamp {
-		a.reloadKeymap()
+	if a.keymapChecking {
+		a.keymapCheckAgain = true
+		return
 	}
+	a.keymapChecking = true
+	path := keybindingsFile()
+	wantStamp := a.keymapStamp
+	gen := a.keymapGen
+	go func() {
+		changed := stampOf(path) != wantStamp
+		var km *keymap.Keymap
+		var problems []string
+		var stamp fileStamp
+		if changed {
+			km, problems, stamp = loadKeymapFrom(path)
+		}
+		a.post(func() {
+			a.keymapChecking = false
+			if changed && gen == a.keymapGen && stamp != a.keymapStamp {
+				a.applyKeymap(km, problems, stamp)
+			}
+			if a.keymapCheckAgain {
+				a.keymapCheckAgain = false
+				a.checkKeymap()
+			}
+		})
+	}()
 }
 
 // reloadKeymap reads keybindings.json again, as it is saved, for every
 // window's keys and menus, and every open editor and diff. It tells what
 // it skipped.
 func (a *App) reloadKeymap() {
+	a.keymapGen++
 	km, problems, stamp := loadKeymap()
+	a.applyKeymap(km, problems, stamp)
+}
+
+func (a *App) applyKeymap(km *keymap.Keymap, problems []string, stamp fileStamp) {
 	a.keymap, a.keymapStamp = km, stamp
 	for _, w := range a.windows {
 		w.keys.SetKeymap(km)

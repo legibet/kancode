@@ -448,6 +448,33 @@ func TestImageViewer(t *testing.T) {
 	waitFor(t, tt, "the diff", func() bool { return tt.HasText("40 × 30") && tt.HasText("image was added") })
 }
 
+func TestImageFileReloadsOffThread(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "pic.png")
+	// ImageFile does not stat on the calling thread; it constructs before the file exists.
+	sig := ui.NewSignalFunc(ImageFile(path), nil)
+	if err := os.WriteFile(path, pngBytes(40, 30), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func() {
+		ImageViewer(sig.Get, ImageViewerOptions{}).Style(s.Width(s.Fill), s.Height(s.Fill))
+	}, 600, 400)
+	defer tt.Close()
+
+	waitFor(t, tt, "initial image", func() bool { return tt.HasText("40 × 30") })
+
+	// Overwrite with a different size and reload: loadPicture resolves fileKey off-thread and decodes anew.
+	if err := os.WriteFile(path, pngBytes(80, 50), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sig.Set(ImageFile(path))
+	waitFor(t, tt, "reloaded image", func() bool { return tt.HasText("80 × 50") })
+
+	if e := tt.StaticEffects(); len(e) > 0 {
+		t.Errorf("static effects: %v", e)
+	}
+}
+
 // A document may hold the tag that marks where a region's Markdown goes:
 // one of its own shows nothing, whatever it names.
 func TestMarkdownForgedBodyTag(t *testing.T) {

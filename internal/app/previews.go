@@ -67,7 +67,7 @@ func (sess *Session) viewerTab(kind tabKind, path string, asPreview bool) *Tab {
 		preview: ui.NewSignal(asPreview)}
 	switch kind {
 	case tabImage:
-		t.image = ui.NewSignalFunc(preview.ImageFile(path), func(a, b preview.Image) bool { return a.Key == b.Key })
+		t.image = ui.NewSignalFunc(preview.ImageFile(path), nil)
 	case tabPDF:
 		// Its web view is made as the tab first shows.
 		t.pdf = preview.NewPDF(sess.win.native, path)

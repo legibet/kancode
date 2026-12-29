@@ -2,7 +2,9 @@ package app
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -108,5 +110,117 @@ func TestChosenPathWithoutRow(t *testing.T) {
 	tree.selected.Set("pkg/gone.go")
 	if n := tree.chosen(); n != nil {
 		t.Fatalf("chosen %q, want none", n.rel)
+	}
+}
+
+// Typing a new or renamed file name reports syntax errors immediately,
+// checks disk collisions off the main thread, blocks colliding submits,
+// and leaves no untracked reads or static effects.
+func TestTreeEditValidation(t *testing.T) {
+	sess := testSession(t)
+	tree := sess.tree
+	if err := os.WriteFile(filepath.Join(sess.root, "taken.go"), []byte("package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sess.root, "other.go"), []byte("package p\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tree.root.loading, tree.root.loaded = false, true
+	tree.root.kids.Set(mergeEntries(tree.root, []entry{{"other.go", false}, {"taken.go", false}}))
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(260), s.Height(240)).Children(sess.fileTreeList)
+	}, 260, 240)
+	defer tt.Close()
+
+	waitUntil := func(what string, cond func() bool) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			tt.Advance(20 * time.Millisecond)
+			if cond() {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for %s; texts=%q", what, tt.Texts())
+	}
+
+	// New file: syntax error shows immediately on the next frame.
+	tree.newIn(tree.root, false)
+	e := tree.edit.Peek()
+	e.name.Set("/bad.go")
+	tt.Frame()
+	if !tt.HasText("can't start with a slash") {
+		t.Fatalf("syntax error did not show immediately: %q", tt.Texts())
+	}
+
+	// Existing name: warning appears once off-thread os.Lstat completes.
+	e.name.Set("taken.go")
+	waitUntil("collision warning", func() bool { return tt.HasText("already exists here") })
+
+	// Submitting a colliding name keeps the edit open and does not create/overwrite.
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if tree.edit.Peek() != e {
+		t.Fatal("colliding submit closed the edit")
+	}
+
+	// Changing to a non-colliding name clears the warning immediately.
+	e.name.Set("fresh.go")
+	tt.Frame()
+	if tt.HasText("already exists here") {
+		t.Fatalf("stale collision warning lingered after name change: %q", tt.Texts())
+	}
+
+	// Escape cancels cleanly.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if tree.edit.Peek() != nil {
+		t.Fatal("escape did not close tree edit")
+	}
+
+	// Case-only rename on a case-insensitive volume is allowed by existsProblem.
+	takenPath := filepath.Join(sess.root, "taken.go")
+	if msg := existsProblem(takenPath, "TAKEN.GO", true, "taken.go"); msg != "" {
+		t.Fatalf("case-only rename rejected: %q", msg)
+	}
+	if msg := existsProblem(takenPath, "taken.go", false, ""); !strings.Contains(msg, "already exists") {
+		t.Fatalf("new file collision not detected: %q", msg)
+	}
+
+	// Rename collision also blocks submit without closing the edit.
+	otherNode := tree.root.kids.Peek()[0]
+	tree.startRename(otherNode)
+	re := tree.edit.Peek()
+	re.name.Set("taken.go")
+	waitUntil("rename collision warning", func() bool { return tt.HasText("already exists here") })
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if tree.edit.Peek() != re {
+		t.Fatal("colliding rename submit closed the edit")
+	}
+	tree.endEdit()
+	tt.Frame()
+
+	// Immediate submit before the async existence check completes still blocks
+	// colliding names off the main thread without closing the edit.
+	tree.newIn(tree.root, false)
+	e2 := tree.edit.Peek()
+	tt.Frame()
+	e2.name.Set("other.go")
+	tt.Key(0, ui.KeyEnter)
+	waitUntil("async submit collision warning", func() bool { return tt.HasText("already exists here") })
+	if tree.edit.Peek() != e2 {
+		t.Fatal("immediate colliding submit closed the edit")
+	}
+	tree.endEdit()
+	tt.Frame()
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %+v", u)
+	}
+	if se := tt.StaticEffects(); len(se) > 0 {
+		t.Errorf("static effects: %+v", se)
 	}
 }

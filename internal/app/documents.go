@@ -289,12 +289,14 @@ func (w *Window) saveAs(doc *document.Document, then func()) {
 	if p := doc.Path().Peek(); p != "" {
 		dir = filepath.Dir(p)
 	}
-	// A removed worktree's directory is gone: the dialog picks one.
-	if _, err := os.Stat(dir); err != nil {
-		dir = ""
-	}
 	name := ui.Untrack(func() string { return docTitle(doc) })
 	go func() {
+		// A removed worktree's directory is gone: the dialog picks one.
+		if dir != "" {
+			if _, err := os.Stat(dir); err != nil {
+				dir = ""
+			}
+		}
 		// Every file, which Windows' dialog would otherwise leave its type
 		// box empty for.
 		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: w.native, DefaultPath: filepath.Join(dir, name),

@@ -23,7 +23,9 @@ func (sess *Session) activate() {
 	if sess.root == "" {
 		return
 	}
+	sess.deactivate()
 	ctx, cancel := context.WithCancel(sess.ctx)
+	sess.activeCtx = ctx
 	sess.stopWatch = cancel
 	sess.watchStale.Set(false)
 	roots := []string{sess.root}
@@ -38,6 +40,15 @@ func (sess *Session) activate() {
 			}
 		})
 	}
+}
+
+// workCtx returns the context for background refresh work: the active
+// session context when activated/deactivated, else sess.ctx.
+func (sess *Session) workCtx() context.Context {
+	if sess.activeCtx != nil {
+		return sess.activeCtx
+	}
+	return sess.ctx
 }
 
 // reread reads everything the session shows again: its files, open
@@ -56,12 +67,14 @@ func (sess *Session) rewatch() {
 	sess.activate()
 }
 
-// deactivate stops the session's watches as another session is shown.
+// deactivate stops the session's watches and background refreshes as
+// another session is shown.
 func (sess *Session) deactivate() {
 	if sess.stopWatch != nil {
 		sess.stopWatch()
 		sess.stopWatch = nil
 	}
+	sess.filesPending = nil
 }
 
 // close ends the session with its window: its watches, Git commands,

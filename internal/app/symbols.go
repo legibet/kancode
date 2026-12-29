@@ -333,11 +333,20 @@ func (sess *Session) symbolIndex() *symbols.Index {
 			return
 		}
 		for _, rel := range files.Snapshot().Paths {
+			if ctx.Err() != nil {
+				return
+			}
 			if symbols.Supported(rel) {
 				ix.Update(filepath.Join(root, filepath.FromSlash(rel)))
 			}
 		}
+		if ctx.Err() != nil {
+			return
+		}
 		ix.Wait()
+		if ctx.Err() != nil {
+			return
+		}
 		sess.win.native.Update(func() {
 			sess.symbolsReady = true
 			if q := sess.win.quick; q.open.Peek() && q.mode != nil && q.mode.prefix == "#" {
@@ -363,33 +372,74 @@ func (sess *Session) whenSymbols(fn func()) {
 	sess.afterSymbols = append(sess.afterSymbols, fn)
 }
 
-// updateSymbols has the symbol index read again the files under dirs, or
-// every file for none, and those of gone, which Update drops if they left.
-func (sess *Session) updateSymbols(dirs []string, gone ...[]string) {
+type symbolTarget interface {
+	Update(path string)
+	Remove(path string)
+}
+
+// updateSymbols removes deleted files under dirs from the symbol index and
+// queues each surviving supported file under dirs (or all files when dirs
+// is empty) at most once. It exits early when the session closes or
+// deactivates.
+func (sess *Session) updateSymbols(dirs []string, prev ...[]string) {
 	ix := sess.symbols
-	if ix == nil {
+	ctx := sess.workCtx()
+	if ix == nil || ctx.Err() != nil {
 		return
 	}
 	root := sess.root
 	paths := sess.files.Snapshot().Paths
 	go func() {
-		under := func(rel string) bool {
-			if len(dirs) == 0 {
+		syncSymbols(ctx, ix, root, dirs, paths, prev...)
+	}()
+}
+
+// syncSymbols deduplicates surviving and deleted supported paths under
+// dirs, calling ix.Update once per surviving file and ix.Remove once per
+// deleted file, exiting immediately if ctx is cancelled.
+func syncSymbols(ctx context.Context, ix symbolTarget, root string, dirs, paths []string, prev ...[]string) {
+	under := func(rel string) bool {
+		if len(dirs) == 0 {
+			return true
+		}
+		for _, d := range dirs {
+			if d == "." || rel == d || strings.HasPrefix(rel, d+"/") {
 				return true
 			}
-			for _, d := range dirs {
-				if d == "." || rel == d || strings.HasPrefix(rel, d+"/") {
-					return true
-				}
-			}
-			return false
 		}
-		for _, list := range append(gone, paths) {
-			for _, rel := range list {
-				if under(rel) && symbols.Supported(rel) {
-					ix.Update(filepath.Join(root, filepath.FromSlash(rel)))
-				}
-			}
+		return false
+	}
+	surviving := make(map[string]struct{}, len(paths))
+	for _, rel := range paths {
+		if ctx.Err() != nil {
+			return
 		}
-	}()
+		if !under(rel) || !symbols.Supported(rel) {
+			continue
+		}
+		if _, dup := surviving[rel]; dup {
+			continue
+		}
+		surviving[rel] = struct{}{}
+		ix.Update(filepath.Join(root, filepath.FromSlash(rel)))
+	}
+	removed := make(map[string]struct{})
+	for _, list := range prev {
+		for _, rel := range list {
+			if ctx.Err() != nil {
+				return
+			}
+			if !under(rel) || !symbols.Supported(rel) {
+				continue
+			}
+			if _, ok := surviving[rel]; ok {
+				continue
+			}
+			if _, dup := removed[rel]; dup {
+				continue
+			}
+			removed[rel] = struct{}{}
+			ix.Remove(filepath.Join(root, filepath.FromSlash(rel)))
+		}
+	}
 }

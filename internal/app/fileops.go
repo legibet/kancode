@@ -21,15 +21,25 @@ import (
 // there; Move to Trash, Copy Path and Reveal in Finder act on the row
 // chosen. The documents of files moved follow them (Registry.Moved).
 
+// nameCheck is the result of checking off the main thread whether name
+// already exists in a treeEdit's directory.
+type nameCheck struct {
+	name string
+	msg  string
+}
+
 // treeEdit is a name being typed in the tree: of a new file or folder in
 // dir, or node's new name.
 type treeEdit struct {
-	dir   *fileNode
-	node  *fileNode // renamed; nil for a new file or folder
-	isDir bool      // a new folder
-	name  *ui.Signal[string]
-	draft *fileNode // the row of a new file's or folder's name
-	note  *fileNode // the row saying what is wrong with the name
+	dir       *fileNode
+	node      *fileNode // renamed; nil for a new file or folder
+	isDir     bool      // a new folder
+	name      *ui.Signal[string]
+	exists    *ui.Signal[nameCheck] // off-thread collision check for the current name
+	checkGen  int                   // cancels superseded or closed existence checks
+	submitGen int                   // cancels superseded async finish checks
+	draft     *fileNode             // the row of a new file's or folder's name
+	note      *fileNode             // the row saying what is wrong with the name
 }
 
 // withEdit adds the rows of the name being typed in n to its children.
@@ -56,8 +66,8 @@ func (t *fileTree) withEdit(n *fileNode, kids []*fileNode) []*fileNode {
 	return kids
 }
 
-// problem says what is wrong with name for e, "" when nothing is.
-func (t *fileTree) problem(e *treeEdit, name string) string {
+// syntaxProblem checks name syntax synchronously without touching disk.
+func (t *fileTree) syntaxProblem(e *treeEdit, name string) string {
 	name = strings.TrimSpace(name)
 	if name == "" || e.node != nil && name == e.node.name {
 		return ""
@@ -70,13 +80,56 @@ func (t *fileTree) problem(e *treeEdit, name string) string {
 			return fmt.Sprintf("“%s” is not a valid file or folder name.", name)
 		}
 	}
-	p := filepath.Join(t.sess.root, filepath.FromSlash(e.dir.rel), filepath.FromSlash(name))
-	if _, err := os.Lstat(p); err == nil && (e.node == nil || !strings.EqualFold(name, e.node.name)) {
+	return ""
+}
+
+// existsProblem checks on disk whether path already exists, allowing a
+// case-only rename of the same file on case-insensitive volumes.
+func existsProblem(path, name string, renamed bool, oldName string) string {
+	if _, err := os.Lstat(path); err == nil && (!renamed || !strings.EqualFold(name, oldName)) {
 		// A rename changing only case finds the file itself on a
 		// case-insensitive volume.
 		return fmt.Sprintf("“%s” already exists here. Choose a different name.", name)
 	}
 	return ""
+}
+
+// problem says what is wrong with name for e, "" when nothing is. Syntax
+// errors report immediately; existence checks come from e.exists.
+func (t *fileTree) problem(e *treeEdit, name string) string {
+	if msg := t.syntaxProblem(e, name); msg != "" {
+		return msg
+	}
+	if ex := e.exists.Get(); ex.name == strings.TrimSpace(name) {
+		return ex.msg
+	}
+	return ""
+}
+
+// checkExists runs os.Lstat off the main thread for raw and posts the
+// result back to e.exists unless superseded or the edit ended.
+func (t *fileTree) checkExists(e *treeEdit, raw string, post func(func())) {
+	e.checkGen++
+	name := strings.TrimSpace(raw)
+	if name == "" || e.node != nil && name == e.node.name || t.syntaxProblem(e, name) != "" {
+		return
+	}
+	gen := e.checkGen
+	p := filepath.Join(t.sess.root, filepath.FromSlash(e.dir.rel), filepath.FromSlash(name))
+	renamed := e.node != nil
+	oldName := ""
+	if renamed {
+		oldName = e.node.name
+	}
+	go func() {
+		msg := existsProblem(p, name, renamed, oldName)
+		post(func() {
+			if t.edit.Peek() != e || e.checkGen != gen {
+				return
+			}
+			e.exists.Set(nameCheck{name: name, msg: msg})
+		})
+	}()
 }
 
 // newIn starts typing the name of a new file or folder in dir.
@@ -96,6 +149,7 @@ func (t *fileTree) startRename(n *fileNode) {
 
 func (t *fileTree) begin(e *treeEdit) {
 	t.endEdit()
+	e.exists = ui.NewSignal(nameCheck{})
 	e.note = &fileNode{rel: "\x00note", edit: e, parent: e.dir}
 	t.edit.Set(e)
 }
@@ -103,9 +157,12 @@ func (t *fileTree) begin(e *treeEdit) {
 // endEdit stops typing a name, giving the keyboard back to the tree if
 // the name had it.
 func (t *fileTree) endEdit() {
-	if t.edit.Peek() == nil {
+	e := t.edit.Peek()
+	if e == nil {
 		return
 	}
+	e.checkGen++
+	e.submitGen++
 	focused := t.el.Valid() && t.el.FocusWithin()
 	t.edit.Set(nil)
 	if focused {
@@ -114,25 +171,76 @@ func (t *fileTree) endEdit() {
 }
 
 // finish ends typing a name: Return makes the file or the rename, unless
-// the name is wrong; leaving the field does too, or gives up.
-func (t *fileTree) finish(e *treeEdit, submit bool) {
+// the name is wrong; leaving the field does too, or gives up. Existence
+// checks that have not completed yet run off the main thread.
+func (t *fileTree) finish(e *treeEdit, submit bool, post func(func())) {
 	if t.edit.Peek() != e {
 		return
 	}
 	name := strings.TrimSpace(e.name.Peek())
-	if t.problem(e, name) != "" {
+	if name == "" || e.node != nil && name == e.node.name {
+		t.endEdit()
+		return
+	}
+	if t.syntaxProblem(e, name) != "" {
 		if submit {
-			mygo.Shell.Beep()
+			t.beep()
 			return
 		}
-		name = ""
+		t.endEdit()
+		return
 	}
+	if ex := e.exists.Peek(); ex.name == name {
+		if ex.msg != "" {
+			if submit {
+				t.beep()
+				return
+			}
+			t.endEdit()
+			return
+		}
+		t.commitEdit(e, name)
+		return
+	}
+	e.submitGen++
+	gen := e.submitGen
+	p := filepath.Join(t.sess.root, filepath.FromSlash(e.dir.rel), filepath.FromSlash(name))
+	renamed := e.node != nil
+	oldName := ""
+	if renamed {
+		oldName = e.node.name
+	}
+	go func() {
+		msg := existsProblem(p, name, renamed, oldName)
+		post(func() {
+			if t.edit.Peek() != e || e.submitGen != gen || strings.TrimSpace(e.name.Peek()) != name {
+				return
+			}
+			e.exists.Set(nameCheck{name: name, msg: msg})
+			if msg != "" {
+				if submit {
+					t.beep()
+					return
+				}
+				t.endEdit()
+				return
+			}
+			t.commitEdit(e, name)
+		})
+	}()
+}
+
+func (t *fileTree) beep() {
+	if t.sess.win.native != nil {
+		mygo.Shell.Beep()
+	}
+}
+
+func (t *fileTree) commitEdit(e *treeEdit, name string) {
 	t.endEdit()
-	switch {
-	case name == "" || e.node != nil && name == e.node.name:
-	case e.node != nil:
+	if e.node != nil {
 		t.move(e.node, e.dir, name)
-	default:
+	} else {
 		t.create(e.dir, name, e.isDir)
 	}
 }
@@ -157,6 +265,14 @@ func (t *fileTree) editRow(n *fileNode) {
 }
 
 func (t *fileTree) nameField(e *treeEdit) {
+	c := ui.Current()
+	ui.Watch(e.name.Get, func(raw, _ string) {
+		t.checkExists(e, raw, c.Post)
+	})
+	ui.OnCleanup(func() {
+		e.checkGen++
+		e.submitGen++
+	})
 	ui.Row().Style(treeRow).Children(func() {
 		if e.isDir || e.node != nil && e.node.dir {
 			ui.Icon(icFolder).Style(treeIcon)
@@ -173,7 +289,7 @@ func (t *fileTree) nameField(e *treeEdit) {
 			}
 			in.SetTextSelection(0, len([]rune(stem)))
 		}
-		in.OnSubmit(func() { t.finish(e, true) })
+		in.OnSubmit(func() { t.finish(e, true, c.Post) })
 		in.OnKey(func(ev ui.KeyEvent) bool {
 			if ev.Key == ui.KeyEscape {
 				t.endEdit()
@@ -181,7 +297,7 @@ func (t *fileTree) nameField(e *treeEdit) {
 			}
 			return false
 		})
-		in.OnFocusLeave(func() { t.finish(e, false) })
+		in.OnFocusLeave(func() { t.finish(e, false, c.Post) })
 	})
 }
 
