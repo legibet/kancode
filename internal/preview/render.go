@@ -62,7 +62,8 @@ type renderKey struct {
 type rendered struct {
 	svg *ui.SVG
 	// w and h are a diagram's size in DIPs, or a formula's in ems, depth
-	// the part of h below the baseline.
+	// how far below the baseline the formula ends: negative above it, as
+	// \cdot does.
 	w, h, depth float32
 	err         error
 	// cost is the bytes of its SVG, for the cache's cap.
@@ -283,7 +284,7 @@ func (k renderKind) result(out renderOutput) *rendered {
 	} else {
 		// MathJax's viewBox is in thousandths of an em, its baseline at 0.
 		r.w, r.h = float32(vb[2]/1000), float32(vb[3]/1000)
-		r.depth = max(0, float32((vb[1]+vb[3])/1000))
+		r.depth = float32((vb[1] + vb[3]) / 1000)
 	}
 	return r
 }

@@ -756,8 +756,15 @@ func (pv *preview) inlineMath(tex string, size float32, missed *bool) (markdown.
 	}
 	em := size * mathScale
 	color := pv.th.Text
-	return markdown.InlineObject{Width: r.w * em, Height: r.h * em, Depth: r.depth * em,
-		Draw: func(p *ui.Painter, rect ui.Rect) { p.Icon(r.svg, rect, color) }}, true
+	// The object's box always reaches the baseline, which the formula may
+	// end above or start below.
+	ascent := (r.h - r.depth) * em
+	return markdown.InlineObject{Width: r.w * em, Height: max(ascent, 0), Depth: max(r.depth, 0) * em,
+		Draw: func(p *ui.Painter, box ui.Rect) {
+			box.Y += max(-ascent, 0)
+			box.H = r.h * em
+			p.Icon(r.svg, box, color)
+		}}, true
 }
 
 // mathArrived makes the views that asked for inline math not rendered yet

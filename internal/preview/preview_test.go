@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
@@ -414,6 +416,84 @@ func TestMarkdownPreview(t *testing.T) {
 	if e := tt.StaticEffects(); len(e) > 0 {
 		t.Errorf("static effects: %v", e)
 	}
+}
+
+// boxPage renders each source, a viewBox, as a filled box of that size.
+type boxPage struct{}
+
+func (boxPage) render(_ context.Context, jobs []renderJob) ([]renderOutput, error) {
+	out := make([]renderOutput, len(jobs))
+	for i, j := range jobs {
+		var x, y, w, h float64
+		if _, err := fmt.Sscan(j.Src, &x, &y, &w, &h); err != nil {
+			return nil, err
+		}
+		out[i] = renderOutput{SVG: fmt.Sprintf(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="%s"><rect x="%v" y="%v" width="%v" height="%v"/></svg>`, j.Src, x, y, w, h),
+			ViewBox: []float64{x, y, w, h}}
+	}
+	return out, nil
+}
+
+func (boxPage) close() {}
+
+// Inline math stands on the baseline of the text around it, wherever the
+// formula ends: MathJax's viewBox has the baseline at 0.
+func TestInlineMathBaseline(t *testing.T) {
+	renderer = newRenderService(func() (renderPage, error) { return boxPage{}, nil })
+	const scale = 2
+	for _, c := range []struct{ like, viewBox string }{
+		{"^2", "0 -834 1000 834"},
+		{"f(x)", "0 -750 1900 1000"},
+		{"a matrix", "0 -1450 2001 2400"},
+		{`\cdots, above the baseline`, "0 -310 1172 120"},
+		{`{}_{\ldots}, below the baseline`, "0 66 820 84"},
+	} {
+		buf := editor.NewBuffer("H $" + c.viewBox + "$\n")
+		var md *MarkdownPreview
+		tt := ui.NewTester(func() {
+			md = Markdown(MarkdownSource{Buffer: buf, Version: buf.Version, Path: filepath.Join(t.TempDir(), "a.md")}, MarkdownOptions{})
+			md.Style(s.Width(s.Fill), s.Height(s.Fill))
+		}, 400, 200)
+		tt.SetScale(scale)
+		waitFor(t, tt, c.like, func() bool { return tt.HasText("H \uFFFC") })
+
+		var y, h float64
+		fmt.Sscan(c.viewBox, new(float64), &y, new(float64), &h)
+		px := float64(md.pv.th.FontSize*mathScale) * scale / 1000
+		text, box := inkRuns(tt.Image())
+		if top, bottom := float64(text.Max.Y)+y*px, float64(text.Max.Y)+(y+h)*px; math.Abs(float64(box.Min.Y)-top) > 1.5 || math.Abs(float64(box.Max.Y)-bottom) > 1.5 {
+			t.Errorf("%s: drawn from %d to %d px, want %.1f to %.1f, the baseline at %d", c.like, box.Min.Y, box.Max.Y, top, bottom, text.Max.Y)
+		}
+		// Nor does a formula make its line taller than itself and the text.
+		if line, _ := tt.Find("H \uFFFC"); float64(line.H) > max(h*px/scale, float64(md.pv.th.FontSize*md.pv.th.LineHeight))+1 {
+			t.Errorf("%s: a line of %v DIPs for a formula of %.1f", c.like, line.H, h*px/scale)
+		}
+	}
+}
+
+// inkRuns returns the bounds of the first and the last run of columns with
+// dark pixels in img.
+func inkRuns(img *image.RGBA) (first, last image.Rectangle) {
+	b := img.Bounds()
+	inRun := false
+	for x := b.Min.X; x < b.Max.X; x++ {
+		var col image.Rectangle
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			if img.RGBAAt(x, y).G < 128 {
+				col = col.Union(image.Rect(x, y, x+1, y+1))
+			}
+		}
+		if !col.Empty() {
+			if !inRun {
+				last = image.Rectangle{}
+			}
+			last = last.Union(col)
+		} else if inRun && first.Empty() {
+			first = last
+		}
+		inRun = !col.Empty()
+	}
+	return first, last
 }
 
 func TestImageViewer(t *testing.T) {
