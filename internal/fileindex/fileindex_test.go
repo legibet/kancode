@@ -50,7 +50,7 @@ func runGit(t *testing.T, dir string, args ...string) {
 
 func rescan(t *testing.T, x *Index, dirs ...string) []string {
 	t.Helper()
-	if err := x.Rescan(context.Background(), dirs...); err != nil {
+	if err := x.Rescan(t.Context(), dirs...); err != nil {
 		t.Fatal(err)
 	}
 	return x.Snapshot().Paths
@@ -226,13 +226,13 @@ func TestRescanCanceled(t *testing.T) {
 	x := New(root)
 	rescan(t, x)
 	write(t, filepath.Join(root, "b.txt"), "")
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if err := x.Rescan(ctx); !errors.Is(err, context.Canceled) {
 		t.Errorf("Rescan with a canceled context = %v", err)
 	}
 	expect(t, x.Snapshot().Paths, "a.txt")
-	if err := x.Rescan(context.Background(), "../up"); err == nil {
+	if err := x.Rescan(t.Context(), "../up"); err == nil {
 		t.Error("a directory outside the worktree must be refused")
 	}
 }
@@ -332,7 +332,7 @@ func TestConcurrentRescans(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, dirs := range [][]string{{"."}, {"a"}, {"b", "c"}, {"a/x"}, {"."}, {"c"}} {
 		wg.Go(func() {
-			if err := x.Rescan(context.Background(), dirs...); err != nil {
+			if err := x.Rescan(t.Context(), dirs...); err != nil {
 				t.Error(err)
 			}
 		})

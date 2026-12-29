@@ -1,6 +1,8 @@
 package document
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -12,7 +14,7 @@ import (
 func backups(t *testing.T, r *Registry) []string {
 	t.Helper()
 	entries, err := os.ReadDir(r.backupDir)
-	if err != nil && !os.IsNotExist(err) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		t.Fatal(err)
 	}
 	var names []string

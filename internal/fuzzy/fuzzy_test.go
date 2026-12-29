@@ -502,7 +502,7 @@ func TestRank(t *testing.T) {
 	paths = append(paths, "dir1/sub1/file.go", "README.md")
 	for _, query := range []string{"file1", "d1/s1/f", "fil 12", "README", "nothing-matches-this"} {
 		q := PrepareQuery(query)
-		got := Rank(context.Background(), q, paths, FileItem, 50)
+		got := Rank(t.Context(), q, paths, FileItem, 50)
 
 		// The same order as sorting everything.
 		var s scratch
@@ -529,13 +529,13 @@ func TestRank(t *testing.T) {
 			}
 		}
 	}
-	if got := Rank(context.Background(), PrepareQuery("README"), paths, FileItem, 1); len(got) != 1 || paths[got[0].Index] != "README.md" {
+	if got := Rank(t.Context(), PrepareQuery("README"), paths, FileItem, 1); len(got) != 1 || paths[got[0].Index] != "README.md" {
 		t.Errorf("README: %+v", got)
 	}
-	if Rank(context.Background(), PrepareQuery(" "), paths, FileItem, 10) != nil {
+	if Rank(t.Context(), PrepareQuery(" "), paths, FileItem, 10) != nil {
 		t.Error("an empty query ranks nothing")
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	if Rank(ctx, PrepareQuery("file"), paths, FileItem, 10) != nil {
 		t.Error("a canceled rank returns nil")
@@ -576,7 +576,7 @@ func BenchmarkRank(b *testing.B) {
 		b.Run(query, func(b *testing.B) {
 			q := PrepareQuery(query)
 			for b.Loop() {
-				Rank(context.Background(), q, paths, FileItem, 200)
+				Rank(b.Context(), q, paths, FileItem, 200)
 			}
 		})
 	}
