@@ -21,9 +21,9 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: golangci/golangci-lint-action@v10.0.0
+      - uses: golangci/golangci-lint-action@v10
         with:
-          version: v2.16.0
+          version: v2.16
       - name: MyGo vet
         run: go tool mygo vet .
 
