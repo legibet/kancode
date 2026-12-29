@@ -581,3 +581,302 @@ func BenchmarkRank(b *testing.B) {
 		})
 	}
 }
+
+// refScorePiece is a reference rune-only DP scorer matching the original
+// implementation before single-character and ASCII fast paths.
+func refScoreRunes(target string, p *piece, allowNonContiguous bool) (int, []Match, int, []rune, []int) {
+	var runes, lower []rune
+	var offs []int
+	for i, r := range target {
+		runes = append(runes, r)
+		lower = append(lower, toLower(r))
+		offs = append(offs, i)
+	}
+	offs = append(offs, len(target))
+
+	n, m := len(runes), len(p.lower)
+	if m == 0 || n < m {
+		return 0, nil, n, lower, offs
+	}
+	scores := make([]int, n*m)
+	seqs := make([]int32, n*m)
+	for qi := range m {
+		row, prev := qi*n, (qi-1)*n
+		qc, ql := p.runes[qi], p.lower[qi]
+		for ti := range n {
+			cur := row + ti
+			left := 0
+			if ti > 0 {
+				left = scores[cur-1]
+			}
+			scores[cur], seqs[cur] = left, 0
+			if !sameChar(ql, lower[ti]) {
+				continue
+			}
+			diag, seq := 0, int32(0)
+			if qi > 0 && ti > 0 {
+				diag, seq = scores[prev+ti-1], seqs[prev+ti-1]
+			}
+			if qi > 0 && diag == 0 {
+				continue
+			}
+			sc := 1
+			if seq > 0 {
+				sc += min(int(seq), 3)*6 + max(0, int(seq)-3)*3
+			}
+			if qc == runes[ti] {
+				sc++
+			}
+			if ti == 0 {
+				sc += 8
+			} else if b := separatorBonus(runes[ti-1]); b > 0 {
+				sc += b
+			} else if 'A' <= runes[ti] && runes[ti] <= 'Z' && seq == 0 {
+				sc += 2
+			}
+			sc += diag
+			if sc >= left && (allowNonContiguous || qi > 0 || (ti+m <= n && slices.Equal(lower[ti:ti+m], p.lower))) {
+				scores[cur], seqs[cur] = sc, seq+1
+			}
+		}
+	}
+	var pos []int
+	for qi, ti := m-1, n-1; qi >= 0 && ti >= 0; ti-- {
+		if seqs[qi*n+ti] != 0 {
+			pos = append(pos, ti)
+			qi--
+		}
+	}
+	slices.Reverse(pos)
+	var spans []Match
+	for i, idx := range pos {
+		if i > 0 && pos[i-1] == idx-1 {
+			spans[len(spans)-1].End = offs[idx+1]
+		} else {
+			spans = append(spans, Match{offs[idx], offs[idx+1]})
+		}
+	}
+	return scores[n*m-1], spans, n, lower, offs
+}
+
+func refScorePiece(it *Item, p *piece, sep string, preferLabel bool) (int, []Match, []Match) {
+	allowNonContiguous := !p.contiguous
+	if preferLabel || it.Description == "" {
+		if score, spans, n, lower, offs := refScoreRunes(it.Label, p, allowNonContiguous); score > 0 {
+			m := len(p.lower)
+			if slices.Equal(lower[:m], p.lower) {
+				return labelPrefixScoreThreshold + (200*m+n)/(2*n) + score, []Match{{0, offs[m]}}, nil
+			}
+			return labelScoreThreshold + score, spans, nil
+		}
+	}
+	if it.Description == "" {
+		return 0, nil, nil
+	}
+	score, spans, _, _, _ := refScoreRunes(it.Description+sep+it.Label, p, allowNonContiguous)
+	if score == 0 {
+		return 0, nil, nil
+	}
+	prefix := len(it.Description) + len(sep)
+	var label, desc []Match
+	for _, h := range spans {
+		switch {
+		case h.Start < prefix && h.End > prefix:
+			label = append(label, Match{0, h.End - prefix})
+			desc = append(desc, Match{h.Start, prefix})
+		case h.Start >= prefix:
+			label = append(label, Match{h.Start - prefix, h.End - prefix})
+		default:
+			desc = append(desc, h)
+		}
+	}
+	return score, label, desc
+}
+
+func refScoreItem(it *Item, q *Query) (int, []Match, []Match) {
+	if q.normalized == "" || it.Label == "" {
+		return 0, nil, nil
+	}
+	if it.Path != "" && samePath(q.pathNormalized, it.Path) {
+		var desc []Match
+		if it.Description != "" {
+			desc = []Match{{0, len(it.Description)}}
+		}
+		return pathIdentityScore, []Match{{0, len(it.Label)}}, desc
+	}
+	sep := ""
+	if it.Path != "" {
+		sep = "/"
+	}
+	preferLabel := it.Path == "" || !q.containsPathSeparator
+	if q.pieces == nil {
+		return refScorePiece(it, &q.whole, sep, preferLabel)
+	}
+	total := 0
+	var label, desc []Match
+	for i := range q.pieces {
+		sc, lm, dm := refScorePiece(it, &q.pieces[i], sep, preferLabel)
+		if sc == 0 {
+			return 0, nil, nil
+		}
+		total += sc
+		label = append(label, lm...)
+		desc = append(desc, dm...)
+	}
+	return total, normalizeMatches(label), normalizeMatches(desc)
+}
+
+func refCompareAnything(a, b, lookFor string) int {
+	la, lb, lookFor := strings.ToLower(a), strings.ToLower(b), strings.ToLower(lookFor)
+	pa, pb := strings.HasPrefix(la, lookFor), strings.HasPrefix(lb, lookFor)
+	if pa != pb {
+		return boolOrder(pa)
+	}
+	if pa {
+		if c := len(la) - len(lb); c != 0 {
+			if c < 0 {
+				return -1
+			}
+			return 1
+		}
+	}
+	if sa, sb := strings.HasSuffix(la, lookFor), strings.HasSuffix(lb, lookFor); sa != sb {
+		return boolOrder(sa)
+	}
+	if c := strings.Compare(la, lb); c != 0 {
+		return c
+	}
+	return strings.Compare(a, b)
+}
+
+func TestDifferentialAgainstReference(t *testing.T) {
+	items := []Item{
+		FileItem("s.go"),
+		FileItem("S.go"),
+		FileItem("src/server.go"),
+		FileItem("src/Server.go"),
+		FileItem("src/net/http/server.go"),
+		FileItem("src/net/http/Server.go"),
+		FileItem("src/a_b-c.d'e\"f:g.go"),
+		FileItem("abc/a_b.txt"),
+		FileItem("dir/ab.txt"),
+		FileItem("dir/ba.txt"),
+		FileItem("dir1/same.go"),
+		FileItem("dir2/same.go"),
+		FileItem("Dir1/same.go"),
+		FileItem("dir1/Same.go"),
+		FileItem("alpha/file.go"),
+		FileItem("beta/file.go"),
+		FileItem("docs/设计文档.md"),
+		FileItem("源码/解析器.go"),
+		FileItem("Kelvin.txt"),
+		FileItem("dir/Kelvin.txt"),
+		FileItem("über/straße.go"),
+		FileItem("Über/Straße.go"),
+		FileItem("İstanbul/index.go"),
+		FileItem("i/İ.txt"),
+		FileItem("src/café/file.go"),
+		FileItem("café/Server.go"),
+		FileItem("x/.github/"),
+		{Label: "Open File", Description: "File"},
+		{Label: "Save File", Description: "File"},
+		{Label: "save file", Description: "File"},
+		{Label: "a\\b", Description: "c\\d"},
+		{Label: "foo", Description: ""},
+		{Label: "Foo", Description: ""},
+		{Label: "barFoo", Description: ""},
+		{Label: "fooBar", Description: ""},
+	}
+
+	queries := []string{
+		"s", "S", "f", "F", "k", "K", "i", "I",
+		".", "-", "_", ":", "/", `\`,
+		`"s"`, `"/"`, `"\"`, `"ab"`, `"sF"`, `"文档"`, `"dir/file"`,
+		"İ", "ü", "文", "K", "é",
+		"fmt", "sf", "sF", "server", "net/http/server.go", `net\http\server.go`,
+		"a/b", `a\b`, "üb/str", "kelvin", "café",
+		"src server", "s f", "dir same", `abc "ab"`, "über str", "file open",
+		"foo", "Foo", "same", "Same", "zzzqqq",
+	}
+
+	for _, raw := range queries {
+		q := PrepareQuery(raw)
+		for idx, it := range items {
+			got := ScoreItem(it, q)
+			refScore, refLabel, refDesc := refScoreItem(&it, q)
+			var want ItemScore
+			if refScore > 0 {
+				want = ItemScore{
+					Score:              refScore,
+					LabelMatches:       clipMatches(refLabel, len(it.Label)),
+					DescriptionMatches: clipMatches(refDesc, len(it.Description)),
+				}
+			}
+			if got.Score != want.Score ||
+				!slices.Equal(got.LabelMatches, want.LabelMatches) ||
+				!slices.Equal(got.DescriptionMatches, want.DescriptionMatches) {
+				t.Fatalf("query %q item[%d] %+v:\n got %+v\nwant %+v", raw, idx, it, got, want)
+			}
+		}
+
+		// Verify Rank ordering and matches against reference scoring.
+		for _, limit := range []int{5, len(items)} {
+			got := Rank(context.Background(), q, items, func(it Item) Item { return it }, limit)
+			var refAll []candidate
+			for idx, it := range items {
+				sc, lm, dm := refScoreItem(&it, q)
+				if sc > 0 {
+					refAll = append(refAll, candidate{
+						index: idx,
+						item:  it,
+						score: sc,
+						label: boundsOf(lm),
+						desc:  boundsOf(dm),
+					})
+				}
+			}
+			slices.SortFunc(refAll, func(a, b candidate) int { return compare(&a, &b, q) })
+			if len(refAll) > limit {
+				refAll = refAll[:limit]
+			}
+			if len(got) != len(refAll) {
+				t.Fatalf("Rank(%q, limit=%d): len = %d, want %d", raw, limit, len(got), len(refAll))
+			}
+			for i := range got {
+				if got[i].Index != refAll[i].index || got[i].Score != refAll[i].score {
+					t.Fatalf("Rank(%q, limit=%d)[%d]: got idx=%d score=%d, want idx=%d score=%d",
+						raw, limit, i, got[i].Index, got[i].Score, refAll[i].index, refAll[i].score)
+				}
+			}
+		}
+	}
+}
+
+func TestCompareAnythingEquivalenceAndZeroAllocs(t *testing.T) {
+	stringsSet := []string{
+		"foo", "Foo", "FOO", "foobar", "fooBar", "barfoo", "barFoo",
+		"abc", "Abc", "abd", "a", "A", "aa", "ab",
+		"café", "Café", "über", "Über", "Kelvin", "kelvin", "İ", "i",
+	}
+	lookFors := []string{"foo", "FOO", "a", "A", "bar", "café", "CAFÉ", "k", "İ", "i"}
+	for _, look := range lookFors {
+		q := PrepareQuery(look)
+		for _, a := range stringsSet {
+			for _, b := range stringsSet {
+				got := compareAnything(a, b, q.normalizedLower, q.normalizedLowerASCII)
+				want := refCompareAnything(a, b, q.normalized)
+				if got != want {
+					t.Fatalf("compareAnything(%q, %q, %q) = %d, want %d", a, b, look, got, want)
+				}
+			}
+		}
+	}
+
+	q := PrepareQuery("Foo")
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = compareAnything("FooBar.go", "barFoo.go", q.normalizedLower, q.normalizedLowerASCII)
+	})
+	if allocs != 0 {
+		t.Errorf("ASCII compareAnything allocated %v times, want 0", allocs)
+	}
+}
