@@ -85,11 +85,13 @@ type Registry struct {
 	// waits for.
 	pending sync.WaitGroup
 
-	// Optional hooks for local history: called on the main thread after a
-	// file write or a non-symlink move completes.
+	// Optional hooks for local history and state checkpoints: called on the
+	// main thread after a file write, a non-symlink move, or a document
+	// becoming dirty.
 	onSave    func(SaveEvent)
 	maxBefore int
 	onMove    func(from, to string)
+	onDirty   func(*Document)
 }
 
 // NewRegistry returns an empty registry. post runs a function on the main
@@ -110,6 +112,12 @@ func (r *Registry) SetOnSave(maxBefore int, fn func(SaveEvent)) {
 // file or directory move succeeds, before queued saves resume.
 func (r *Registry) SetOnMove(fn func(from, to string)) {
 	r.onMove = fn
+}
+
+// SetOnDirty installs a hook called on the main thread when a document
+// transitions from clean to dirty.
+func (r *Registry) SetOnDirty(fn func(*Document)) {
+	r.onDirty = fn
 }
 
 // Document is an open file, or an untitled text not saved yet.
@@ -538,9 +546,13 @@ func (d *Document) Touch() {
 
 // updateDirty sets Dirty from the buffer and returns it.
 func (d *Document) updateDirty() bool {
+	was := d.dirty.Peek()
 	dirty := d.unsynced || d.buf.Modified()
 	d.dirty.Set(dirty)
 	d.version.Set(d.buf.Version())
+	if dirty && !was && d.r.onDirty != nil {
+		d.r.onDirty(d)
+	}
 	return dirty
 }
 

@@ -168,7 +168,7 @@ func newWindow(a *App, slot int) *Window {
 		// of every window at once.
 		if !e.DefaultPrevented() && !a.quitting {
 			a.remember(w)
-			a.saveState()
+			a.flushState(w)
 		}
 	})
 	w.native.OnClosed(func() {
@@ -197,6 +197,7 @@ func newWindow(a *App, slot int) *Window {
 	})
 	a.windows = append(a.windows, w)
 	a.focused = w
+	a.scheduleStateSave()
 	return w
 }
 

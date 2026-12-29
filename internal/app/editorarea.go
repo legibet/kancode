@@ -160,6 +160,7 @@ func topLine(ed *editor.State) int {
 // Group is an editor group: a row of tabs and the chosen tab's content.
 type Group struct {
 	id   int
+	sess *Session
 	tabs *ui.Signal[[]*Tab]
 	sel  *ui.Signal[int] // index of the chosen tab
 	// size is the group's share of the editor area's width, against the
@@ -183,8 +184,14 @@ type Group struct {
 
 func (sess *Session) newGroup() *Group {
 	return &Group{
-		id: sess.id(), tabs: ui.NewSignalFunc([]*Tab(nil), nil), sel: ui.NewSignal(0), size: ui.NewSignal[float32](1),
+		id: sess.id(), sess: sess, tabs: ui.NewSignalFunc([]*Tab(nil), nil), sel: ui.NewSignal(0), size: ui.NewSignal[float32](1),
 		dropAt: ui.NewSignal(-1), dropIn: ui.NewSignal(false),
+	}
+}
+
+func (g *Group) noteTabsChanged() {
+	if g.sess != nil && g.sess.win != nil && g.sess.win.app != nil {
+		g.sess.win.app.scheduleStateSave()
 	}
 }
 
@@ -218,6 +225,7 @@ func (g *Group) add(t *Tab, preview bool) {
 			tabs[i] = t
 			g.tabs.Set(tabs)
 			g.sel.Set(i)
+			g.noteTabsChanged()
 			return
 		}
 	}
@@ -230,6 +238,7 @@ func (g *Group) insert(t *Tab, i int) {
 	i = min(max(i, 0), len(tabs))
 	g.tabs.Set(slices.Insert(slices.Clone(tabs), i, t))
 	g.sel.Set(i)
+	g.noteTabsChanged()
 }
 
 // take takes the tab at i out of the group, keeping what it holds, as it
@@ -244,6 +253,7 @@ func (g *Group) take(i int) *Tab {
 	if sel := g.sel.Peek(); sel > i || sel == i && sel == len(tabs)-1 {
 		g.sel.Set(max(sel-1, 0))
 	}
+	g.noteTabsChanged()
 	return t
 }
 
@@ -546,6 +556,7 @@ func (sess *Session) moveTab(t *Tab, g *Group, at int) {
 			at--
 		}
 		g.sel.Set(at)
+		g.noteTabsChanged()
 	case from == g:
 		g.sel.Set(i)
 	default:

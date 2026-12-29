@@ -29,6 +29,8 @@ Implementation: `internal/document`, `internal/localhistory`, and `internal/app/
 ## Hot Exit
 
 - Closing the last window on Windows and Linux exits via Hot Exit without prompting (`files.hotExit: onExit`). On macOS, closing a window leaves the app running, so closing a window still prompts.
+- To preserve unsaved edits and workspace layout across crashes or power loss, `State.json` is checkpointed durably off the main thread (with `fsync`, atomic rename, and a last-known-good `State.json.bak` fallback) whenever windows, projects, tabs, or document dirty state change, and flushed synchronously on quit, window close, and project switch.
+- On startup, after saved windows and tabs finish restoring, any dirty Hot Exit backups still unclaimed are swept automatically without prompting: files belonging to an open worktree open in that window, and any remaining loose or untitled dirty backups open in a projectless window.
 
 ## Local History and Timeline
 

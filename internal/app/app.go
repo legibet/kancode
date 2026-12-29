@@ -52,12 +52,17 @@ type App struct {
 	timelineHideGit     *ui.Signal[bool]
 	restored            bool     // the Hot Exit backups are back
 	afterRestore        []func() // what waits for them
+	restoringSessions   int      // sessions still opening their restored tabs
+	afterSessionRestore []func() // what waits for those sessions to finish
 	// unclaimed are documents with unsaved changes for the sessions of
 	// their files to show: those Hot Exit restored, and those a
 	// replacement could not save as its window closed.
 	unclaimed []*document.Document
 
-	state *savedState
+	state       *savedState
+	stateWriter *stateWriter
+	// openProjectless opens a new projectless window; defaults to newEmptyWindow.
+	openProjectless func() *Window
 	// codeSize is the code's font size, settings.json's zoomed, which the
 	// breakpoint of the diffs' automatic layout grows with.
 	codeSize    *ui.Signal[float32]
@@ -83,6 +88,7 @@ func Run() {
 	set, setProblems, setStamp := loadSettings()
 	a := &App{keymap: km, keymapStamp: stamp, keymapProblems: problems,
 		settings: set, settingsStamp: setStamp, settingsProblems: setProblems, state: loadState()}
+	a.stateWriter = newStateWriter(stateFile(), stateCheckpointDelay, a.post)
 	a.codeSize = ui.NewSignal(a.fontSettings().EditorFontSize)
 	a.localHistoryEnabled = ui.NewSignal(a.settings.LocalHistoryEnabled)
 	a.timelineHideLocal = ui.NewSignal(a.state.TimelineHideLocal)
@@ -91,6 +97,7 @@ func Run() {
 	a.docs = document.NewRegistry(a.post, userFile("Backups"))
 	a.docs.SetOnSave(localhistory.MaxFileSize, a.onDocumentSaved)
 	a.docs.SetOnMove(a.history.Move)
+	a.docs.SetOnDirty(func(*document.Document) { a.scheduleStateSave() })
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		a.openArgs(args, workingDir)
 	})
@@ -119,19 +126,7 @@ func Run() {
 	// windows close, and comes back as it starts.
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		a.quitting = true
-		a.state.Windows = nil
-		for _, w := range a.windows {
-			if w.root != "" {
-				a.remember(w)
-				a.state.Windows = append(a.state.Windows, savedOpen{Slot: w.slot, Project: w.projectKey()})
-			} else if s := w.session.Peek().snapshot(); len(s.Groups) > 0 {
-				// A window without a project keeps its tabs itself.
-				a.state.Windows = append(a.state.Windows, savedOpen{Slot: w.slot, Session: s})
-			}
-		}
-		a.state.TimelineHideLocal = a.timelineHideLocal.Peek()
-		a.state.TimelineHideGit = a.timelineHideGit.Peek()
-		a.saveState()
+		a.flushState(nil)
 		a.history.Flush()
 		if err := a.docs.Flush(); err != nil {
 			log.Printf("back up documents: %v", err)
@@ -175,6 +170,9 @@ func Run() {
 			if len(a.windows) == 0 {
 				a.openEmpty()
 			}
+			a.whenRestored(func() {
+				a.whenSessionsRestored(a.sweepUnclaimed)
+			})
 			// What keybindings.json and settings.json had wrong as the app
 			// started shows once its windows are there.
 			a.warnKeymap(a.keymapProblems)
@@ -534,8 +532,11 @@ func (a *App) windowClosed(w *Window) {
 		a.focused = nil
 	}
 	a.windows = slices.DeleteFunc(a.windows, func(x *Window) bool { return x == w })
-	if !a.quitting && a.windowless() {
-		a.noWindows()
+	if !a.quitting {
+		a.scheduleStateSave()
+		if a.windowless() {
+			a.noWindows()
+		}
 	}
 }
 

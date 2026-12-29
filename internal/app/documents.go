@@ -83,6 +83,79 @@ func (sess *Session) showUnclaimed() {
 	})
 }
 
+// sweepUnclaimed routes any dirty documents still in a.unclaimed after startup
+// restoration finishes: files under an open window's session open there, and
+// any remaining loose or untitled dirty backups open together in a projectless
+// window without promoting their parent directory into a project.
+func (a *App) sweepUnclaimed() {
+	if len(a.unclaimed) == 0 {
+		return
+	}
+	remaining := a.unclaimed
+	a.unclaimed = nil
+	var loose []*document.Document
+	for _, doc := range remaining {
+		if !doc.Dirty().Peek() || a.tabsOf(doc) > 0 {
+			continue
+		}
+		if p := doc.Path().Peek(); p != "" {
+			if sess := a.owningSession(p); sess != nil {
+				doc.Retain()
+				sess.addDocTab(doc, openOptions{})
+				continue
+			}
+		}
+		loose = append(loose, doc)
+	}
+	if len(loose) == 0 {
+		return
+	}
+	w := a.projectlessWindow()
+	if w.quick != nil {
+		w.quick.close(false)
+	}
+	sess := w.session.Peek()
+	for _, doc := range loose {
+		doc.Retain()
+		sess.addDocTab(doc, openOptions{})
+	}
+	if w.native != nil {
+		w.native.Focus()
+	}
+}
+
+// owningSession returns the innermost open session whose directory contains p.
+func (a *App) owningSession(p string) *Session {
+	var best *Session
+	for _, w := range a.windows {
+		if w.root == "" {
+			continue
+		}
+		for _, sess := range w.sessions {
+			if sess.root != "" && sess.ctx.Err() == nil && within(sess.root, p) && (best == nil || len(sess.root) > len(best.root)) {
+				best = sess
+			}
+		}
+	}
+	return best
+}
+
+// projectlessWindow returns an open window without a project, or creates one.
+func (a *App) projectlessWindow() *Window {
+	if a.focused != nil && a.focused.root == "" && !a.focused.closed {
+		return a.focused
+	}
+	for _, w := range a.windows {
+		if w.root == "" && !w.closed {
+			return w
+		}
+	}
+	if a.openProjectless != nil {
+		return a.openProjectless()
+	}
+	return a.newEmptyWindow(0, nil)
+}
+
 // openFile shows path in a tab: the group's tab of it if there is one,
 // else a new tab, which replaces the group's preview tab when opening as
 // a preview.

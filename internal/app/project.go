@@ -131,6 +131,7 @@ func (w *Window) show(sess *Session) {
 	w.session.Set(sess)
 	sess.activate()
 	w.native.SetTitle(w.title())
+	w.app.scheduleStateSave()
 }
 
 // title names the window after its project, and the worktree shown when
@@ -199,9 +200,6 @@ func (w *Window) load(dir string, repo *git.Repo) {
 	if sp := w.app.state.Projects[w.projectKey()]; sp != nil {
 		w.applySaved(sp)
 	}
-	if had {
-		w.app.saveState()
-	}
 	first := newSession(w, w.root, repo)
 	w.sessions[w.root] = first
 	w.startSession(first)
@@ -210,6 +208,11 @@ func (w *Window) load(dir string, repo *git.Repo) {
 		sess.close()
 	}
 	w.used = time.Now()
+	if had {
+		w.app.flushState(nil)
+	} else {
+		w.app.scheduleStateSave()
+	}
 	w.refreshWorktrees()
 }
 

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -103,36 +105,216 @@ func (d *savedDiff) spec() diffSpec {
 	return diffSpec{kind: d.Kind, path: d.Path, orig: d.Orig, rev: d.Rev, parent: d.Parent, target: d.Target}
 }
 
+const stateCheckpointDelay = time.Second
+
 func stateFile() string { return userFile("State.json") }
 
-// loadState reads what the app saved as it last quit; nothing if it
-// can't.
-func loadState() *savedState {
-	st := &savedState{Projects: map[string]*savedProject{}}
-	data, err := os.ReadFile(stateFile())
+func stateBackupFile(path string) string { return path + ".bak" }
+
+// loadState reads what the app last saved or checkpointed, falling back to
+// the last-known-good copy if State.json is unreadable or corrupt.
+func loadState() *savedState { return loadStateFrom(stateFile()) }
+
+func loadStateFrom(path string) *savedState {
+	st, err := readStateFile(path)
 	if err == nil {
-		err = json.Unmarshal(data, st)
+		return st
 	}
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("state: %v", err)
+	}
+	if bak, berr := readStateFile(stateBackupFile(path)); berr == nil {
+		return bak
+	} else if !errors.Is(berr, fs.ErrNotExist) {
+		log.Printf("state backup: %v", berr)
+	}
+	return &savedState{Projects: map[string]*savedProject{}}
+}
+
+func readStateFile(path string) (*savedState, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var st savedState
+	if err := json.Unmarshal(data, &st); err != nil {
+		return nil, err
 	}
 	if st.Projects == nil {
 		st.Projects = map[string]*savedProject{}
 	}
-	return st
+	return &st, nil
 }
 
-// saveState writes the state, keeping the projects used last, and
-// those of the windows open or being restored, whatever their age.
-func (a *App) saveState() {
+// stateWriter debounces State.json checkpoints on the main thread and
+// serializes JSON marshaling and durable disk writes off the main thread so
+// late background writes can never overwrite newer snapshots.
+type stateWriter struct {
+	path  string
+	delay time.Duration
+	post  func(func())
+
+	// Main thread only.
+	timer    *time.Timer
+	timerGen uint64
+	seq      uint64
+
+	// Serializes background writes and synchronous flushes.
+	ioMu sync.Mutex
+	done uint64
+	wg   sync.WaitGroup
+}
+
+func newStateWriter(path string, delay time.Duration, post func(func())) *stateWriter {
+	if delay <= 0 {
+		delay = stateCheckpointDelay
+	}
+	return &stateWriter{path: path, delay: delay, post: post}
+}
+
+func (sw *stateWriter) schedule(fn func()) {
+	if sw == nil || sw.path == "" {
+		return
+	}
+	if sw.timer != nil {
+		sw.timer.Reset(sw.delay)
+		return
+	}
+	gen := sw.timerGen
+	sw.timer = time.AfterFunc(sw.delay, func() {
+		sw.post(func() {
+			if sw.timerGen != gen {
+				return
+			}
+			sw.timer = nil
+			fn()
+		})
+	})
+}
+
+func (sw *stateWriter) stopTimer() {
+	if sw == nil {
+		return
+	}
+	sw.timerGen++
+	if sw.timer != nil {
+		sw.timer.Stop()
+		sw.timer = nil
+	}
+}
+
+func (sw *stateWriter) writeAsync(st *savedState) {
+	if sw == nil || sw.path == "" {
+		return
+	}
+	sw.seq++
+	seq := sw.seq
+	sw.wg.Go(func() {
+		sw.write(seq, st)
+	})
+}
+
+func (sw *stateWriter) flush(st *savedState) {
+	if sw == nil || sw.path == "" {
+		return
+	}
+	sw.stopTimer()
+	sw.seq++
+	sw.write(sw.seq, st)
+	sw.wg.Wait()
+}
+
+func (sw *stateWriter) write(seq uint64, st *savedState) {
+	sw.ioMu.Lock()
+	defer sw.ioMu.Unlock()
+	if seq <= sw.done {
+		return
+	}
+	sw.done = seq
+	data, err := json.MarshalIndent(st, "", "\t")
+	if err == nil {
+		err = writeStateFile(sw.path, data)
+	}
+	if err != nil {
+		log.Printf("state: %v", err)
+	}
+}
+
+// scheduleStateSave requests a debounced State.json checkpoint.
+func (a *App) scheduleStateSave() {
+	if a.quitting || a.state == nil || a.stateWriter == nil {
+		return
+	}
+	a.stateWriter.schedule(a.checkpointState)
+}
+
+func (a *App) checkpointState() {
+	if a.quitting || a.state == nil || a.stateWriter == nil {
+		return
+	}
+	a.stateWriter.writeAsync(a.captureState(nil))
+}
+
+// flushState cancels any pending checkpoint timer and writes the current state
+// synchronously through the serialized writer, excluding a closing window when
+// exclude is non-nil.
+func (a *App) flushState(exclude *Window) {
+	if a.state == nil {
+		return
+	}
+	snap := a.captureState(exclude)
+	if a.stateWriter != nil {
+		a.stateWriter.flush(snap)
+	}
+}
+
+// captureState updates a.state from the open windows and returns a deep clone
+// safe to marshal off the main thread.
+func (a *App) captureState(exclude *Window) *savedState {
 	st := a.state
+	if st.Projects == nil {
+		st.Projects = map[string]*savedProject{}
+	}
+	seen := map[string]bool{}
+	var windows []savedOpen
+	for _, w := range a.windows {
+		if w == exclude {
+			continue
+		}
+		if w.root != "" {
+			a.remember(w)
+			k := w.projectKey()
+			seen[k] = true
+			windows = append(windows, savedOpen{Slot: w.slot, Project: k})
+		} else if w.session != nil {
+			if s := w.session.Peek().snapshot(); len(s.Groups) > 0 {
+				// A window without a project keeps its tabs itself.
+				windows = append(windows, savedOpen{Slot: w.slot, Session: s})
+			}
+		}
+	}
+	for k, slot := range a.restoring {
+		if !seen[k] {
+			windows = append(windows, savedOpen{Slot: slot, Project: k})
+		}
+	}
+	slices.SortFunc(windows, func(x, y savedOpen) int { return cmp.Compare(x.Slot, y.Slot) })
+	st.Windows = windows
+	if a.timelineHideLocal != nil {
+		st.TimelineHideLocal = a.timelineHideLocal.Peek()
+	}
+	if a.timelineHideGit != nil {
+		st.TimelineHideGit = a.timelineHideGit.Peek()
+	}
 	if len(st.Projects) > maxProjects {
 		keep := map[string]bool{}
 		for k := range a.restoring {
 			keep[k] = true
 		}
 		for _, w := range a.windows {
-			keep[w.projectKey()] = true
+			if w != exclude {
+				keep[w.projectKey()] = true
+			}
 		}
 		keys := slices.SortedFunc(maps.Keys(st.Projects), func(x, y string) int {
 			return st.Projects[y].Used.Compare(st.Projects[x].Used)
@@ -143,19 +325,91 @@ func (a *App) saveState() {
 			}
 		}
 	}
-	data, err := json.MarshalIndent(st, "", "\t")
-	if err == nil {
-		err = writeAtomic(stateFile(), data)
-	}
-	if err != nil {
-		log.Printf("state: %v", err)
-	}
+	return cloneSavedState(st)
 }
 
-// writeAtomic writes a file through a temporary file renamed over it, so
-// that a crash leaves the old one whole.
+func cloneSavedState(st *savedState) *savedState {
+	out := &savedState{
+		FontZoom:          st.FontZoom,
+		TimelineHideLocal: st.TimelineHideLocal,
+		TimelineHideGit:   st.TimelineHideGit,
+		Projects:          make(map[string]*savedProject, len(st.Projects)),
+	}
+	if len(st.Windows) > 0 {
+		out.Windows = make([]savedOpen, len(st.Windows))
+		for i, w := range st.Windows {
+			w.Session = cloneSavedSession(w.Session)
+			out.Windows[i] = w
+		}
+	}
+	for k, sp := range st.Projects {
+		if sp == nil {
+			continue
+		}
+		cp := *sp
+		cp.Sessions = make(map[string]*savedSession, len(sp.Sessions))
+		for root, sess := range sp.Sessions {
+			cp.Sessions[root] = cloneSavedSession(sess)
+		}
+		out.Projects[k] = &cp
+	}
+	return out
+}
+
+func cloneSavedSession(s *savedSession) *savedSession {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if len(s.Groups) > 0 {
+		cp.Groups = make([]savedGroup, len(s.Groups))
+		for i, g := range s.Groups {
+			if len(g.Tabs) > 0 {
+				g.Tabs = slices.Clone(g.Tabs)
+				for j := range g.Tabs {
+					if g.Tabs[j].Diff != nil {
+						d := *g.Tabs[j].Diff
+						g.Tabs[j].Diff = &d
+					}
+				}
+			}
+			cp.Groups[i] = g
+		}
+	}
+	cp.Folders = slices.Clone(s.Folders)
+	cp.Recent = slices.Clone(s.Recent)
+	cp.Compare = slices.Clone(s.Compare)
+	return &cp
+}
+
+// writeStateFile keeps a last-known-good copy of path before overwriting it.
+func writeStateFile(path string, data []byte) error {
+	bak := stateBackupFile(path)
+	backedUp := false
+	if prev, err := os.ReadFile(path); err == nil && json.Valid(prev) {
+		if berr := writeAtomic(bak, prev); berr != nil {
+			log.Printf("state backup: %v", berr)
+		} else {
+			backedUp = true
+		}
+	}
+	if err := writeAtomic(path, data); err != nil {
+		return err
+	}
+	if !backedUp {
+		if _, err := os.Stat(bak); errors.Is(err, fs.ErrNotExist) {
+			if berr := writeAtomic(bak, data); berr != nil {
+				log.Printf("state backup: %v", berr)
+			}
+		}
+	}
+	return nil
+}
+
+// writeAtomic writes a file through a temporary file synced and renamed over
+// it, so that a crash leaves the old or new file whole.
 func writeAtomic(path string, data []byte) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	f, err := os.CreateTemp(filepath.Dir(path), ".state-*")
@@ -163,6 +417,9 @@ func writeAtomic(path string, data []byte) error {
 		return err
 	}
 	_, err = f.Write(data)
+	if err == nil {
+		err = f.Sync()
+	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
@@ -201,8 +458,11 @@ func (st *savedState) moveProject(from, to string) {
 
 // remember keeps the state of w's project for the next time it opens.
 func (a *App) remember(w *Window) {
-	if w.root == "" {
+	if w.root == "" || w.session == nil {
 		return
+	}
+	if a.state.Projects == nil {
+		a.state.Projects = map[string]*savedProject{}
 	}
 	sp := &savedProject{
 		Shown:          w.session.Peek().root,
@@ -357,6 +617,7 @@ func (sess *Session) restore(s *savedSession) {
 	sess.recent = s.Recent
 	sess.recentTargets = s.Compare
 	a := sess.win.app
+	a.restoringSessions++
 	a.whenRestored(func() {
 		docs := map[string]*document.Document{}
 		pending := 1
@@ -474,6 +735,30 @@ func (sess *Session) restoreTabs(s *savedSession, docs map[string]*document.Docu
 	}
 	a.unclaimed = slices.DeleteFunc(a.unclaimed, func(d *document.Document) bool { return used[d] || inDiffs[d.Path().Peek()] })
 	sess.showUnclaimed()
+	a.sessionRestored()
+}
+
+// whenSessionsRestored runs fn once all sessions currently restoring their
+// saved tabs have finished.
+func (a *App) whenSessionsRestored(fn func()) {
+	if a.restoringSessions == 0 {
+		fn()
+		return
+	}
+	a.afterSessionRestore = append(a.afterSessionRestore, fn)
+}
+
+func (a *App) sessionRestored() {
+	if a.restoringSessions > 0 {
+		a.restoringSessions--
+	}
+	if a.restoringSessions == 0 && len(a.afterSessionRestore) > 0 {
+		fns := a.afterSessionRestore
+		a.afterSessionRestore = nil
+		for _, fn := range fns {
+			fn()
+		}
+	}
 }
 
 // dirtyHere returns the documents with unsaved changes that only w's tabs
