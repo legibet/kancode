@@ -1,7 +1,6 @@
 package keymap
 
 import (
-	"encoding/json"
 	"fmt"
 
 	"github.com/egoist/mygo/ui"
@@ -27,7 +26,6 @@ const (
 type Result struct {
 	Outcome Outcome
 	Command string
-	Args    json.RawMessage
 	// Message is the status a chord shows, as VS Code's: that its first
 	// key was pressed, or that the keys bind no command.
 	Message string
@@ -99,13 +97,13 @@ func (d *Dispatcher) Key(s Stroke, ctx Context) Result {
 		if _, ok := EditorCommand(w.Command); ok && s.Code == 0 {
 			return Result{}
 		}
-		return Result{Outcome: Match, Command: w.Command, Args: w.Args}
+		return Result{Outcome: Match, Command: w.Command}
 	}
 	d.pending = false
 	w := d.keymap.winner(func(sc Shortcut) bool { return sc.Chord() && sc.First == d.first && sc.Second == s }, ctx)
 	switch {
 	case w != nil:
-		return Result{Outcome: Match, Command: w.Command, Args: w.Args}
+		return Result{Outcome: Match, Command: w.Command}
 	case s == Stroke{Key: ui.KeyEscape}:
 		return Result{Outcome: Canceled}
 	}

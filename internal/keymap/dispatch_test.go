@@ -147,7 +147,7 @@ func TestDispatcherUserBindings(t *testing.T) {
 		}
 	}
 	d := NewDispatcher(km)
-	if r := d.Key(mustShortcut(t, "f1").First, ed); r.Command != "workbench.action.gotoLine" || string(r.Args) != "7" {
+	if r := d.Key(mustShortcut(t, "f1").First, ed); r.Outcome != Match || r.Command != "workbench.action.gotoLine" {
 		t.Errorf("F1: %+v", r)
 	}
 	// The keypad's keys, which editors cannot bind, run editor commands here.
