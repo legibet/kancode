@@ -56,9 +56,12 @@ type Match struct {
 // Matcher is a compiled query. It is safe for concurrent use.
 type Matcher struct {
 	re *regexp.Regexp
-	// literal, when set, is a case-sensitive text whose occurrences are
-	// the matches, found without the regexp.
-	literal []byte
+	// literal, when set, is text whose occurrences are the matches, found
+	// without the regexp. When literalFold is set, literal is lowercased
+	// ASCII and applies to pure-ASCII buffers; buffers with non-ASCII bytes
+	// fall back to re for Unicode case folding.
+	literal     []byte
+	literalFold bool
 	// multiline is set when a match may span lines, as in VS Code: when
 	// the regexp mentions \n, \r or \W, or the text contains a newline.
 	// Otherwise matches stay within a line, as ripgrep's do.
@@ -120,8 +123,13 @@ func Compile(q Query) (*Matcher, error) {
 	if m.re, err = regexp.Compile(src); err != nil {
 		return nil, err
 	}
-	if !q.Regex && q.CaseSensitive && !q.WholeWord {
-		m.literal = []byte(q.Pattern)
+	if !q.Regex && !q.WholeWord {
+		if q.CaseSensitive {
+			m.literal = []byte(q.Pattern)
+		} else if isASCII(q.Pattern) {
+			m.literal, _ = lowerASCII(nil, []byte(q.Pattern))
+			m.literalFold = true
+		}
 	}
 
 	if m.expand {
@@ -217,13 +225,15 @@ type scratch struct {
 	buf   []byte // file contents
 	lower []byte // the text with ASCII letters lowercased
 	next  []int
-	locs  [][]int
+	spans [][2]int
+	locs  [][]int // submatch offsets, only populated when m.expand is set
 	repl  []byte
 }
 
 // haystack is a text and, made when first needed, its lowered copy.
 type haystack struct {
 	text, lowered []byte
+	nonASCII      bool
 	s             *scratch
 }
 
@@ -232,7 +242,7 @@ func (h *haystack) get(fold bool) []byte {
 		return h.text
 	}
 	if h.lowered == nil {
-		h.s.lower = lowerASCII(h.s.lower[:0], h.text)
+		h.s.lower, h.nonASCII = lowerASCII(h.s.lower[:0], h.text)
 		h.lowered = h.s.lower
 	}
 	return h.lowered
@@ -259,32 +269,45 @@ func (m *Matcher) find(text []byte, limit int, s *scratch) []Match {
 	if limit <= 0 {
 		limit = int(^uint(0) >> 1)
 	}
+	s.spans = s.spans[:0]
+	s.locs = s.locs[:0]
+
 	h := haystack{text: text, s: s}
-	if m.literal == nil {
-		for _, c := range m.clauses {
-			if !h.containsAny(c) {
-				return nil
-			}
+	if m.literal != nil {
+		if !m.literalFold {
+			m.findLiteralIn(text, 0, len(text), limit, s)
+			return m.matches(text, s)
+		}
+		lowered := h.get(true)
+		if !h.nonASCII {
+			m.findLiteralIn(lowered, 0, len(lowered), limit, s)
+			return m.matches(text, s)
 		}
 	}
 
-	s.locs = s.locs[:0]
-	switch {
-	case m.literal != nil:
-		for i := 0; len(s.locs) < limit; {
-			j := bytes.Index(text[i:], m.literal)
-			if j < 0 {
-				break
-			}
-			i += j + len(m.literal)
-			s.locs = append(s.locs, []int{i - len(m.literal), i})
+	for _, c := range m.clauses {
+		if !h.containsAny(c) {
+			return nil
 		}
-	case m.multiline:
+	}
+	if m.multiline {
 		m.findIn(text, 0, len(text), limit, s)
-	default:
+	} else {
 		m.findInLines(&h, limit)
 	}
 	return m.matches(text, s)
+}
+
+func (m *Matcher) findLiteralIn(hay []byte, start, end, limit int, s *scratch) {
+	n := len(m.literal)
+	for i := start; len(s.spans) < limit; {
+		j := bytes.Index(hay[i:end], m.literal)
+		if j < 0 {
+			break
+		}
+		i += j + n
+		s.spans = append(s.spans, [2]int{i - n, i})
+	}
 }
 
 // findInLines runs the regexp on the lines that hold a needle of m.lines,
@@ -295,7 +318,7 @@ func (m *Matcher) findInLines(h *haystack, limit int) {
 	for range m.lines {
 		s.next = append(s.next, -1)
 	}
-	for pos := 0; pos < len(text) && len(s.locs) < limit; {
+	for pos := 0; pos < len(text) && len(s.spans) < limit; {
 		// The next needle at or after pos.
 		at := pos
 		if len(m.lines) > 0 {
@@ -319,30 +342,37 @@ func (m *Matcher) findInLines(h *haystack, limit int) {
 		if nl := bytes.IndexByte(text[at:], '\n'); nl >= 0 {
 			end = at + nl
 		}
-		m.findIn(text, start, end, limit, s)
+		if m.literal != nil && m.literalFold && isASCIIBytes(text[start:end]) {
+			m.findLiteralIn(h.get(true), start, end, limit, s)
+		} else {
+			m.findIn(text, start, end, limit, s)
+		}
 		pos = end + 1
 	}
 }
 
-// findIn appends the matches of the regexp in text[start:end] to s.locs,
-// as offsets in text.
+// findIn appends the matches of the regexp in text[start:end] to s.spans
+// (and s.locs when expanding submatches), as offsets in text.
 func (m *Matcher) findIn(text []byte, start, end, limit int, s *scratch) {
 	var locs [][]int
 	if m.expand {
-		locs = m.re.FindAllSubmatchIndex(text[start:end], limit-len(s.locs))
+		locs = m.re.FindAllSubmatchIndex(text[start:end], limit-len(s.spans))
 	} else {
-		locs = m.re.FindAllIndex(text[start:end], limit-len(s.locs))
+		locs = m.re.FindAllIndex(text[start:end], limit-len(s.spans))
 	}
 	for _, loc := range locs {
 		if loc[0] == loc[1] {
 			continue // an empty match has nothing to show or replace
 		}
-		for i := range loc {
-			if loc[i] >= 0 {
-				loc[i] += start
+		s.spans = append(s.spans, [2]int{loc[0] + start, loc[1] + start})
+		if m.expand {
+			for i := range loc {
+				if loc[i] >= 0 {
+					loc[i] += start
+				}
 			}
+			s.locs = append(s.locs, loc)
 		}
-		s.locs = append(s.locs, loc)
 	}
 }
 
@@ -352,19 +382,19 @@ const (
 	maxPreviewBefore = 100
 )
 
-// matches turns the match offsets in s.locs, in order, into Matches.
+// matches turns the match offsets in s.spans, in order, into Matches.
 func (m *Matcher) matches(text []byte, s *scratch) []Match {
-	if len(s.locs) == 0 {
+	if len(s.spans) == 0 {
 		return nil
 	}
-	out := make([]Match, 0, len(s.locs))
+	out := make([]Match, 0, len(s.spans))
 	newline := []byte{'\n'}
 	// The line of the last match, found once per line: a minified file
 	// can hold thousands of matches on one line.
 	line, lineStart, lineEnd, scanned := 0, 0, -1, 0
 	previewLine, preview := -1, ""
-	for _, loc := range s.locs {
-		start, end := loc[0], loc[1]
+	for idx, span := range s.spans {
+		start, end := span[0], span[1]
 		if nl := bytes.Count(text[scanned:start], newline); nl > 0 {
 			line += nl
 			lineStart = scanned + bytes.LastIndexByte(text[scanned:start], '\n') + 1
@@ -412,7 +442,7 @@ func (m *Matcher) matches(text []byte, s *scratch) []Match {
 
 		mt.Replacement = m.replace
 		if m.expand {
-			s.repl = m.re.Expand(s.repl[:0], m.template, text, loc)
+			s.repl = m.re.Expand(s.repl[:0], m.template, text, s.locs[idx])
 			mt.Replacement = string(s.repl)
 		}
 		out = append(out, mt)
@@ -454,13 +484,33 @@ var lowerTable = func() (t [256]byte) {
 	return t
 }()
 
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIBytes(b []byte) bool {
+	for _, c := range b {
+		if c >= utf8.RuneSelf {
+			return false
+		}
+	}
+	return true
+}
+
 // lowerASCII returns text with ASCII letters lowercased, reusing dst's
-// storage. Offsets stay the same, so needles found in it are found in
-// text.
-func lowerASCII(dst, text []byte) []byte {
+// storage, and reports whether text contains any non-ASCII byte. Offsets
+// stay the same, so needles found in it are found in text.
+func lowerASCII(dst, text []byte) ([]byte, bool) {
 	dst = slices.Grow(dst, len(text))[:len(text)]
+	var or byte
 	for i, c := range text {
+		or |= c
 		dst[i] = lowerTable[c]
 	}
-	return dst
+	return dst, or >= utf8.RuneSelf
 }

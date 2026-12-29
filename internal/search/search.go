@@ -19,16 +19,12 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"errors"
-	"io"
-	"os"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 )
 
 // Limits used when Options leaves them zero.
@@ -94,6 +90,9 @@ func (m *Matcher) Search(ctx context.Context, opts Options, emit func(FileMatche
 	maxResults := cmp.Or(opts.MaxResults, DefaultMaxResults)
 	maxSize := cmp.Or(opts.MaxFileSize, DefaultMaxFileSize)
 
+	loader := openFileLoader(opts.Root)
+	defer loader.close()
+
 	work, stop := context.WithCancel(ctx)
 	defer stop()
 	results := make(chan FileMatches, 64)
@@ -111,7 +110,7 @@ func (m *Matcher) Search(ctx context.Context, opts Options, emit func(FileMatche
 				if include != nil && !include.MatchString(p) || exclude != nil && exclude.MatchString(p) {
 					continue
 				}
-				text, ok := load(&opts, p, maxSize, &s)
+				text, ok := loader.load(&opts, p, maxSize, &s)
 				if !ok {
 					continue
 				}
@@ -151,33 +150,17 @@ var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
 // load returns the text of the file at p, read into s.buf, or of its
 // document; false when the file is to be skipped.
-func load(opts *Options, p string, maxSize int64, s *scratch) ([]byte, bool) {
+func (l *fileLoader) load(opts *Options, p string, maxSize int64, s *scratch) ([]byte, bool) {
 	if opts.Overlay != nil {
 		if text, ok := opts.Overlay(p); ok {
 			s.buf = append(s.buf[:0], text...)
 			return s.buf, true
 		}
 	}
-	// O_NONBLOCK keeps opening a named pipe from waiting for a writer;
-	// it is then skipped as not a regular file.
-	f, err := os.OpenFile(filepath.Join(opts.Root, filepath.FromSlash(p)), os.O_RDONLY|syscall.O_NONBLOCK, 0)
-	if err != nil {
+	text, ok := l.readFile(p, maxSize, s)
+	if !ok {
 		return nil, false
 	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxSize {
-		return nil, false
-	}
-	size := int(fi.Size())
-	if cap(s.buf) < size {
-		s.buf = make([]byte, size)
-	}
-	n, err := io.ReadFull(f, s.buf[:size])
-	if err != nil && !errors.Is(err, io.ErrUnexpectedEOF) {
-		return nil, false
-	}
-	text := s.buf[:n]
 	if bytes.IndexByte(text[:min(len(text), 8<<10)], 0) >= 0 {
 		return nil, false
 	}

@@ -231,11 +231,7 @@ func reference(q Query, m *Matcher, text []byte) [][2]int {
 func found(m *Matcher, text []byte) [][2]int {
 	var s scratch
 	m.find(text, 0, &s)
-	var out [][2]int
-	for _, loc := range s.locs {
-		out = append(out, [2]int{loc[0], loc[1]})
-	}
-	return out
+	return s.spans
 }
 
 // checkFilters reports where the filters and the per-line runs change
@@ -281,6 +277,16 @@ func TestFiltersNeverDropMatches(t *testing.T) {
 			checkFilters(t, Query{Pattern: p, Regex: true, CaseSensitive: cs}, texts...)
 			checkFilters(t, Query{Pattern: p, CaseSensitive: cs, WholeWord: !cs}, texts...)
 		}
+		checkFilters(t, Query{Pattern: p}, texts...)
+	}
+	// Also test pure-ASCII texts so the case-insensitive ASCII literal fast path is exercised.
+	asciiTexts := [][]byte{
+		[]byte("foo Foo FOO\r\nbar foo_bar (foo)\nfoofoo\nkelvin class cafe"),
+		[]byte("a\nb\nA\nB\nerrors.New Errors.NEW"),
+		[]byte(""),
+	}
+	for _, p := range filterPatterns {
+		checkFilters(t, Query{Pattern: p}, asciiTexts...)
 	}
 }
 
