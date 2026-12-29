@@ -640,6 +640,35 @@ func TestSaveThroughSymlink(t *testing.T) {
 	}
 }
 
+// A file replaced by a symlink to a file that doesn't exist, since it was
+// opened: saving creates the target.
+func TestSaveThroughDanglingSymlink(t *testing.T) {
+	for name, op := range map[string]func(*Document, func(error)){"Save": (*Document).Save, "Overwrite": (*Document).Overwrite} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t)
+			p := e.file("a.txt", "one\n")
+			d := e.open(p)
+			typeIn(d, "two\n")
+			target := filepath.Join(e.dir, "target.txt")
+			if err := os.Remove(p); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, p); err != nil {
+				t.Fatal(err)
+			}
+			if err := e.save(d, op); err != nil {
+				t.Fatal(err)
+			}
+			if fi, _ := os.Lstat(p); fi.Mode()&fs.ModeSymlink == 0 {
+				t.Error("the symlink was replaced by a file")
+			}
+			if got := disk(t, target); got != "one\ntwo\n" {
+				t.Errorf("target has %q", got)
+			}
+		})
+	}
+}
+
 func TestSaveHardLinkInPlace(t *testing.T) {
 	e := newEnv(t)
 	p := e.file("a.txt", "one\n")

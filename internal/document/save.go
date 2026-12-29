@@ -211,7 +211,7 @@ func (d *Document) savedAs(key string, nb baseline, snap editor.Snapshot) *Docum
 // owner. A symlink is written through, to its target.
 func writeFile(path string, data []byte, base baseline, check bool, maxBefore int) (baseline, []byte, bool, fs.FileMode, error) {
 	target := path
-	if t, err := filepath.EvalSymlinks(path); err == nil {
+	if t, err := Canonical(path); err == nil {
 		target = t
 	}
 	var prev []byte
