@@ -250,14 +250,10 @@ func TestDirtyIgnoresDiskChanges(t *testing.T) {
 	if got := written(left); got != "theirs\n" {
 		t.Errorf("disk side shows %q", got)
 	}
-	v := d.DiskVersion().Peek()
 	put(t, p, "theirs again\n")
 	e.check(d)
 	if got := written(left); got != "theirs again\n" {
 		t.Errorf("disk side shows %q after a change", got)
-	}
-	if d.DiskVersion().Peek() == v {
-		t.Error("DiskVersion kept as the disk side changed")
 	}
 
 	if err := e.save(d, (*Document).Overwrite); err != nil {

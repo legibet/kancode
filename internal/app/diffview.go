@@ -969,12 +969,6 @@ func (sess *Session) diffView(g *Group, t *Tab) {
 						ds.Focus()
 					}
 				})
-				if d.spec.kind == diffDisk && d.doc != nil {
-					// The document reads the file again into the disk's
-					// buffer, which an inline viewer, without an editor of
-					// the old side, does not follow (docs/platform-constraints.md).
-					ui.Watch(d.doc.DiskVersion().Get, func(uint64, uint64) { d.state.Refresh() })
-				}
 			})
 		})
 	})

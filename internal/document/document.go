@@ -149,8 +149,6 @@ type Document struct {
 	disk     *editor.Buffer
 	diskRefs int
 	diskHash [sha256.Size]byte
-	// diskVersion counts the changes to the disk buffer's text (DiskVersion).
-	diskVersion *ui.Signal[uint64]
 
 	backup backupState
 }
@@ -277,14 +275,13 @@ func (r *Registry) add(key, name string, buf *editor.Buffer, f Format, base base
 	}
 	d := &Document{
 		r: r, key: key, name: name, buf: buf, base: base,
-		path:        ui.NewSignal(path),
-		format:      ui.NewSignal(f),
-		dirty:       ui.NewSignal(false),
-		deleted:     ui.NewSignal(name == "" && !base.exists),
-		removed:     ui.NewSignal(false),
-		saving:      ui.NewSignal(false),
-		version:     ui.NewSignal(buf.Version()),
-		diskVersion: ui.NewSignal(uint64(0)),
+		path:    ui.NewSignal(path),
+		format:  ui.NewSignal(f),
+		dirty:   ui.NewSignal(false),
+		deleted: ui.NewSignal(name == "" && !base.exists),
+		removed: ui.NewSignal(false),
+		saving:  ui.NewSignal(false),
+		version: ui.NewSignal(buf.Version()),
 	}
 	buf.SetLanguage(languageOf(key, buf))
 	r.docs[key] = d
@@ -743,11 +740,6 @@ func (d *Document) Disk() (buf *editor.Buffer, release func()) {
 	}
 }
 
-// DiskVersion counts the changes to the text of the disk's buffer (Disk)
-// as the document reads the file: views without an editor of that text
-// follow it with it.
-func (d *Document) DiskVersion() ui.Reader[uint64] { return d.diskVersion }
-
 // showDisk brings the disk buffer, if one is shown, up to date with f.
 func (d *Document) showDisk(f diskFile) {
 	var hash [sha256.Size]byte // the empty buffer's, of a file deleted
@@ -759,5 +751,4 @@ func (d *Document) showDisk(f diskFile) {
 	}
 	d.disk.Reset(f.text)
 	d.diskHash = hash
-	d.diskVersion.Update(func(n uint64) uint64 { return n + 1 })
 }

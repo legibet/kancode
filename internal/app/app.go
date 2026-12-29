@@ -12,8 +12,10 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -39,7 +41,7 @@ type App struct {
 	settings         settings.Settings
 	settingsStamp    fileStamp
 	settingsProblems []string
-	// launchFiles are the files the system opened the app with (OnOpenFile)
+	// launchFiles are the files the system opened the app with (OnOpenFiles)
 	// before it was ready.
 	launchFiles []string
 
@@ -95,12 +97,12 @@ func Run() {
 	// Files opened from Finder or dropped on the Dock icon, of the types
 	// mygo.json declares. Those the app starts with come before it is
 	// ready, and count among what it opens as it starts.
-	mygo.App.OnOpenFile(func(path string) {
+	mygo.App.OnOpenFiles(func(paths []string) {
 		if !mygo.App.IsReady() {
-			a.launchFiles = append(a.launchFiles, path)
+			a.launchFiles = append(a.launchFiles, paths...)
 			return
 		}
-		a.open(path)
+		a.open(paths...)
 	})
 	// The app decides what follows its last window (noWindows): MyGo
 	// would quit as all of its windows close, and it counts the hidden
@@ -144,6 +146,10 @@ func Run() {
 		}
 		preview.CloseRenderer()
 	})
+	// The windows' terminals closed with them. A program that ignores the
+	// hangup is killed 2 seconds later, by this process, which stays until
+	// then.
+	mygo.App.OnQuit(func() { terminal.WaitClosed(3 * time.Second) })
 	mygo.App.WhenReady(func() {
 		a.installMenu()
 		a.restoreBackups()
@@ -214,11 +220,7 @@ func (a *App) openArgs(args []string, workingDir string) {
 		}
 		return
 	}
-	list := make([]opening, len(paths))
-	for i, p := range paths {
-		list[i].path = p
-	}
-	a.openAll(list, nil)
+	a.open(paths...)
 }
 
 // argPaths returns the paths the arguments of a command line, after the
@@ -323,9 +325,16 @@ func (a *App) locateThen(o opening, then func(place, error)) {
 	}()
 }
 
-// open opens path, as Open Folder, the command line and the system do
-// (docs/workspace.md): a directory as a project, a file where show puts it.
-func (a *App) open(path string) { a.openAll([]opening{{path: path}}, nil) }
+// open opens paths together, as Open Folder, the command line and the
+// system do (docs/workspace.md): a directory as a project, a file where
+// show puts it.
+func (a *App) open(paths ...string) {
+	list := make([]opening, len(paths))
+	for i, p := range paths {
+		list[i].path = p
+	}
+	a.openAll(list, nil)
+}
 
 // opening is a path to open, in the window numbered slot when it is set,
 // as a project the app restores, by its key.
