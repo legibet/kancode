@@ -211,7 +211,7 @@ func (d *Document) savedAs(key string, nb baseline, snap editor.Snapshot) *Docum
 // owner. A symlink is written through, to its target.
 func writeFile(path string, data []byte, base baseline, check bool, maxBefore int) (baseline, []byte, bool, fs.FileMode, error) {
 	target := path
-	if t, err := filepath.EvalSymlinks(path); err == nil {
+	if t, err := Canonical(path); err == nil {
 		target = t
 	}
 	var prev []byte
@@ -279,7 +279,7 @@ func createFile(path string, data []byte) error {
 		os.Remove(path)
 		return err
 	}
-	return nil
+	return syncDir(filepath.Dir(path))
 }
 
 // replaceFile replaces the file at path, which info describes, with data.
@@ -320,7 +320,7 @@ func replaceFile(path string, info fs.FileInfo, data []byte) error {
 		os.Remove(tmp)
 		return err
 	}
-	return nil
+	return syncDir(filepath.Dir(path))
 }
 
 // adopt gives the temporary file f the owner and permission bits of the
