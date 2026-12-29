@@ -233,7 +233,9 @@ func TestDeleteEntryClearAndPrune(t *testing.T) {
 	st.Flush()
 
 	// Prune removes oldFile (> 60 days old) and keeps newFile.
-	st.Prune(t0.Add(80 * 24 * time.Hour))
+	st.ioMu.Lock()
+	st.pruneLocked(t0.Add(80 * 24 * time.Hour))
+	st.ioMu.Unlock()
 	if entries, _ := st.Entries(oldFile); len(entries) != 0 {
 		t.Fatalf("old file was not pruned: %+v", entries)
 	}
@@ -283,7 +285,9 @@ func TestCorruptManifestPreserved(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Prune and Record must not delete the directory or its snapshot blobs.
-	st.Prune(t0.Add(365 * 24 * time.Hour))
+	st.ioMu.Lock()
+	st.pruneLocked(t0.Add(365 * 24 * time.Hour))
+	st.ioMu.Unlock()
 	st.Record(Record{Path: p, Source: SourceSave, After: []byte("new"), Time: t0.Add(time.Minute)})
 	st.Flush()
 

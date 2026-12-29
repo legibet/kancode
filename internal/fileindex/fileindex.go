@@ -74,9 +74,6 @@ func New(root string) *Index {
 	return x
 }
 
-// Root returns the worktree's directory.
-func (x *Index) Root() string { return x.root }
-
 // Snapshot returns the current file list.
 func (x *Index) Snapshot() *Snapshot { return x.snap.Load() }
 

@@ -105,16 +105,6 @@ func (ix *Index) Update(path string) {
 	}
 }
 
-// Remove drops the symbols of the file at path, as when it is deleted or
-// leaves the workspace's files.
-func (ix *Index) Remove(path string) {
-	ix.mu.Lock()
-	defer ix.mu.Unlock()
-	delete(ix.files, path)
-	// A parse of it under way is not stored (see work).
-	delete(ix.gen, path)
-}
-
 // Close stops indexing and drops the symbols.
 func (ix *Index) Close() {
 	ix.mu.Lock()
@@ -141,16 +131,12 @@ func (ix *Index) work() {
 		path := ix.queue[0]
 		ix.queue = ix.queue[1:]
 		delete(ix.queued, path)
-		gen, ok := ix.gen[path]
-		if !ok {
-			continue // removed since
-		}
+		gen := ix.gen[path]
 		old := ix.files[path]
 		ix.mu.Unlock()
 		fs := readFile(path, old)
 		ix.mu.Lock()
-		// Store the result only if nothing about the file was asked since:
-		// a later Update queued it again, and a Remove dropped it.
+		// Store the result only if no newer Update queued the file again.
 		if !ix.closed && ix.gen[path] == gen {
 			delete(ix.gen, path)
 			if fs == nil {

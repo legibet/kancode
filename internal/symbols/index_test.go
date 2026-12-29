@@ -82,24 +82,14 @@ func TestIndexUpdateRemove(t *testing.T) {
 		t.Errorf("F: %+v", s)
 	}
 
-	// A removed path, and a deleted file the watcher reports.
-	ix.Remove(b)
+	// A deleted file the watcher reports.
 	if err := os.Remove(md); err != nil {
 		t.Fatal(err)
 	}
 	ix.Update(md)
 	ix.Wait()
-	if got, want := names(ix, dir), []string{"a.go:F", "a.go:T"}; !slices.Equal(got, want) {
+	if got, want := names(ix, dir), []string{"a.go:F", "a.go:T", "b.py:b"}; !slices.Equal(got, want) {
 		t.Errorf("after removals: %v, want %v", got, want)
-	}
-
-	// A Remove right after an Update wins, whether the file is still queued
-	// or being parsed.
-	ix.Update(b)
-	ix.Remove(b)
-	ix.Wait()
-	if _, ok := ix.files[b]; ok {
-		t.Error("a removed file was indexed")
 	}
 }
 
