@@ -27,10 +27,24 @@ linters:
         pure-domain:
           files:
             - "!$test"
-            - "**/internal/{git,fileindex,fuzzy,jsonc,localhistory,search,settings,symbols}/**"
+            - "**/internal/{git,fileindex,fuzzy,host,jsonc,localhistory,rpc,search,settings,symbols}/**"
           deny:
             - pkg: "github.com/egoist/mygo"
               desc: "pure domain packages must stay UI-free"
+        server:
+          files:
+            - "!$test"
+            - "**/cmd/kancode-server/**"
+            - "**/internal/{local,remote}/**"
+          deny:
+            - pkg: "github.com/egoist/mygo/"
+              desc: "kancode-server runs without a UI: only MyGo's root package (file watching, terminals)"
+            - pkg: "github.com/legibet/kancode/internal/app"
+              desc: "kancode-server holds no editor state"
+            - pkg: "github.com/legibet/kancode/internal/document"
+              desc: "kancode-server holds no editor state"
+            - pkg: "github.com/legibet/kancode/internal/preview"
+              desc: "kancode-server holds no editor state"
         lower-ui-types-only:
           files:
             - "**/internal/{document,keymap}/**"
