@@ -932,11 +932,12 @@ func (sess *Session) diffView(g *Group, t *Tab) {
 					}
 					// The change may be gone, committed or discarded since,
 					// or be one the text doesn't show.
-					ui.Show(func() bool { return sess.settled(d) != "" }, func() {
-						docBanner(icInfo, "No changes: "+sess.settled(d)+".", s.Palette.TextMuted)
-					}, func() {
-						docBanner(icInfo, "No visible changes: "+sess.invisibleChange(d)+".", s.Palette.TextMuted)
-					})
+					docBanner(icInfo, func() string {
+						if why := sess.settled(d); why != "" {
+							return "No changes: " + why + "."
+						}
+						return "No visible changes: " + sess.invisibleChange(d) + "."
+					}, s.Palette.TextMuted)
 				})
 				sess.configureHunks(d)
 				sess.configureLines(d)

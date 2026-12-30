@@ -6,6 +6,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -179,5 +180,34 @@ func TestDiffLeavesUnsavedDocument(t *testing.T) {
 				t.Errorf("undo leaves %q", got)
 			}
 		})
+	}
+}
+
+// A diff without visible changes says why, in words that follow the
+// status: the change may be committed or discarded while it shows.
+func TestDiffWithoutChangesSaysWhy(t *testing.T) {
+	sess := testSession(t)
+	g := sess.focused.Peek()
+	g.width = func() float32 { return 0 }
+	tab := sess.newDiffTab(diffSpec{kind: diffUnstaged, path: "a.go"}, false)
+	g.add(tab, false)
+	d := tab.diff
+	d.state.Old.Reset("package a\r\n")
+	d.state.New.Reset("package a\n")
+	sess.status.Set(&git.Status{Entries: []git.Entry{{Path: "a.go", X: '.', Y: 'M'}}})
+	d.loaded.Set(true)
+
+	tt := ui.NewTester(func() { sess.diffView(g, tab) }, 800, 400)
+	defer tt.Close()
+	if _, ok := tt.Find("No visible changes: line endings CRLF → LF."); !ok {
+		t.Fatal("the diff does not say what changed")
+	}
+	sess.status.Set(&git.Status{})
+	tt.Advance(20 * time.Millisecond)
+	if _, ok := tt.Find("No changes: the working tree matches the index."); !ok {
+		t.Fatal("the change gone, the diff does not say so")
+	}
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %+v", u)
 	}
 }

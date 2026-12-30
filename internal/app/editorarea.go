@@ -1035,7 +1035,7 @@ func (sess *Session) docView(t *Tab) {
 var docBannerStyle = s.Of(s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(8), s.Padding(6, 14), s.NoShrink(true),
 	small, hairlineBottom, s.Background(s.Palette.Surface))
 
-func docBanner(icon *ui.SVG, text string, color s.Color) {
+func docBanner[V ui.StringValue](icon *ui.SVG, text V, color s.Color) {
 	ui.Row().Style(docBannerStyle).Children(func() {
 		ui.Icon(icon).Style(smallIconSize, s.TextColor(color), s.NoShrink(true))
 		ui.Text(text).Style(s.Grow(1), s.MinWidth(0))
