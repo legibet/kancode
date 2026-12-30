@@ -7,14 +7,64 @@ import (
 	"os/exec"
 	"syscall"
 
+	"github.com/creack/pty"
 	"golang.org/x/sys/unix"
 )
 
 func hideWindow(*exec.Cmd) {}
 
-// killGroup kills the processes of the session pid leads, as a
-// terminal's shell does.
-func killGroup(pid int) { _ = syscall.Kill(-pid, syscall.SIGKILL) }
+// startPTY starts cmd in a terminal of the size given, as the leader of
+// a session of its own, and returns the terminal's other end. Closing
+// that hangs the terminal up even while it is read: the file the pty
+// package opens blocks its reader in the system, and the descriptor
+// would stay open until the read ended, which is until every program in
+// the terminal did.
+func startPTY(cmd *exec.Cmd, z TermSize) (*os.File, error) {
+	f, err := pty.StartWithSize(cmd, &pty.Winsize{
+		Cols: uint16(z.Cols), Rows: uint16(z.Rows),
+		X: uint16(z.Cols * z.CellWidth), Y: uint16(z.Rows * z.CellHeight),
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	// Its own descriptor, which the programs the server starts are not
+	// to have: one of them holding it would keep the terminal open.
+	fd, err := unix.FcntlInt(f.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err == nil {
+		if err = unix.SetNonblock(fd, true); err != nil {
+			unix.Close(fd)
+		}
+	}
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return nil, err
+	}
+	return os.NewFile(uintptr(fd), f.Name()), nil
+}
+
+// foreground returns the process group in the foreground of the
+// terminal f is the other end of, as a shell with job control makes of
+// each command it runs, and 0 when there is none to tell.
+func foreground(f *os.File) int {
+	conn, err := f.SyscallConn()
+	if err != nil {
+		return 0
+	}
+	group := 0
+	_ = conn.Control(func(fd uintptr) { group, _ = unix.IoctlGetInt(int(fd), unix.TIOCGPGRP) })
+	return group
+}
+
+// killGroup kills the processes of the group, if it is one of the
+// session given still: the number of a group that ended may be
+// another's by now.
+func killGroup(group, session int) {
+	if id, err := unix.Getsid(group); err == nil && id == session {
+		_ = syscall.Kill(-group, syscall.SIGKILL)
+	}
+}
 
 // setWinsize tells the program of the terminal f the size of its
 // screen. It may come as the terminal closes, which the file's own

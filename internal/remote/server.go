@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/legibet/kancode/internal/git"
@@ -31,18 +32,21 @@ type Server struct {
 	clients map[string]*client
 	conns   int // connections under way, greeted or not
 	files   keyed
+	ending  sync.WaitGroup // the terminals closed whose programs still run
 }
 
 // client is what the server keeps for a client, between its connections
 // too. A client has one connection at a time: the one it makes ends the
-// one before, whose calls then change nothing more.
+// one before, whose calls then change nothing more. They may still be
+// returning as the next one's arrive: what a late one could undo, as
+// attaching to a terminal, goes by the connection's number (conn).
 type client struct {
-	host host.Host
-	run  string // the run of the client it is kept for
+	host    host.Host
+	session string // the client's session it is kept for
 	// conn counts the client's connections, and end ends the one it has,
 	// nil for none. expiry, set while it has none, lets go of what is
-	// kept for it. All three are under the server's lock.
-	conn   uint64
+	// kept for it. They change under the server's lock.
+	conn   atomic.Uint64
 	end    context.CancelFunc
 	expiry *time.Timer
 
@@ -51,9 +55,11 @@ type client struct {
 	worktrees map[uint64]*worktreeEntry
 	closed    map[uint64]bool // the worktrees the client closed
 	// terminals are the client's terminals by the numbers it gave them,
-	// and closedTerminals the numbers of those it closed.
+	// and closedTerminals the numbers of those it closed. ending is the
+	// server's count of the terminals closed whose programs still run.
 	terminals       map[uint64]*termSession
 	closedTerminals map[uint64]bool
+	ending          *sync.WaitGroup
 }
 
 // worktreeEntry is a worktree a client scans, and its watch.
@@ -100,20 +106,20 @@ func (s *Server) Serve(ctx context.Context, conn io.ReadWriteCloser) error {
 		return ErrBuild
 	}
 	// The client's connection before, if it still has one, ends before
-	// this one is welcomed: nothing it asked for is done after what this
-	// one asks. What was kept for another run of the client goes: that
-	// run is over, as after a crash, and this one knows nothing of it.
+	// this one is welcomed. What was kept for another session of the
+	// client goes: that one is over, as after a crash, and this one
+	// knows nothing of it.
 	s.mu.Lock()
 	c := s.clients[h.Client]
 	var left *client
-	if c != nil && c.run != h.Run {
+	if c != nil && c.session != h.Session {
 		left, c = c, nil
 	}
 	if c == nil {
 		c = &client{
-			host: s.host, run: h.Run,
+			host: s.host, session: h.Session,
 			worktrees: map[uint64]*worktreeEntry{}, closed: map[uint64]bool{},
-			terminals: map[uint64]*termSession{}, closedTerminals: map[uint64]bool{},
+			terminals: map[uint64]*termSession{}, closedTerminals: map[uint64]bool{}, ending: &s.ending,
 		}
 		s.clients[h.Client] = c
 	}
@@ -129,8 +135,7 @@ func (s *Server) Serve(ctx context.Context, conn io.ReadWriteCloser) error {
 			c.expiry = nil
 		}
 	}
-	c.conn++
-	mine := c.conn
+	mine := c.conn.Add(1)
 	c.end = cancel
 	s.mu.Unlock()
 	if left != nil {
@@ -143,7 +148,7 @@ func (s *Server) Serve(ctx context.Context, conn io.ReadWriteCloser) error {
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if c.conn == mine && s.clients[h.Client] == c {
+		if c.conn.Load() == mine && s.clients[h.Client] == c {
 			c.end = nil
 			c.expiry = time.AfterFunc(keep, func() { s.expire(h.Client, c, mine) })
 		}
@@ -157,7 +162,7 @@ func (s *Server) Serve(ctx context.Context, conn io.ReadWriteCloser) error {
 	srv.Register("Host", hostService{s.host, &s.files})
 	srv.Register("Git", gitService{})
 	srv.Register("Worktree", worktreeService{c})
-	srv.Register("Terminal", terminalService{c})
+	srv.Register("Terminal", terminalService{c, mine})
 	srv.Register("Client", clientService{s, h.Client, c, mine})
 	return srv.Serve(ctx, conn)
 }
@@ -166,7 +171,7 @@ func (s *Server) Serve(ctx context.Context, conn io.ReadWriteCloser) error {
 // it has made no connection since the one numbered conn ended.
 func (s *Server) expire(name string, c *client, conn uint64) {
 	s.mu.Lock()
-	if s.clients[name] != c || c.conn != conn || c.end != nil {
+	if s.clients[name] != c || c.conn.Load() != conn || c.end != nil {
 		s.mu.Unlock()
 		return
 	}
@@ -200,7 +205,10 @@ func (c *client) close() {
 	}
 }
 
-// Close lets go of what the server keeps for its clients.
+// Close lets go of what the server keeps for its clients, and returns
+// once the programs of the terminals it closed, now or before, have
+// ended: a server that left before would leave those to go on that
+// ignore their terminal's hanging up.
 func (s *Server) Close() {
 	s.mu.Lock()
 	clients := s.clients
@@ -209,6 +217,7 @@ func (s *Server) Close() {
 	for _, c := range clients {
 		c.close()
 	}
+	s.ending.Wait()
 }
 
 // clientService is what a client asks of the server about itself, over
@@ -220,13 +229,16 @@ type clientService struct {
 	conn uint64
 }
 
+// Ping answers, for a client to tell that its connection is alive.
+func (clientService) Ping(context.Context) error { return nil }
+
 // Bye has the server let go of what it keeps for the client now, as the
 // client quits or closes its last window of the machine: nothing of it
 // is to come back to. One that arrives after the client connected again
 // is of no account.
 func (s clientService) Bye(context.Context) error {
 	s.s.mu.Lock()
-	current := s.s.clients[s.name] == s.c && s.c.conn == s.conn
+	current := s.s.clients[s.name] == s.c && s.c.conn.Load() == s.conn
 	if current {
 		delete(s.s.clients, s.name)
 	}

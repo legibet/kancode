@@ -193,6 +193,12 @@ func newWindow(a *App, m *machine, slot int) *Window {
 	// too.
 	w.native.OnFocus(func() {
 		a.focused = w
+		// A connection that died while the app was away, as with the
+		// computer asleep, is found out now rather than by what is asked
+		// of it next.
+		if l := w.machine.link; l != nil {
+			go l.host.Probe(5 * time.Second)
+		}
 		a.checkKeymap()
 		a.checkSettings()
 		w.used = time.Now()

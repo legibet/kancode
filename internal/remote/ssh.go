@@ -24,12 +24,18 @@ type Target struct {
 }
 
 // ParseTarget reads what the user types for a machine: [user@]host[:port],
-// as ssh takes it or as a URL of the ssh scheme has it.
+// as ssh takes it or as a URL of the ssh scheme has it. A URL with a
+// password or a path is refused, without repeating it: the target is
+// shown, remembered and passed to ssh as it is, and ssh asks for
+// passwords itself.
 func ParseTarget(s string) (Target, error) {
 	s = strings.TrimPrefix(strings.TrimSpace(s), "ssh://")
 	var t Target
 	if i := strings.LastIndex(s, "@"); i >= 0 {
 		t.User, s = s[:i], s[i+1:]
+	}
+	if strings.ContainsAny(t.User, ":/") || strings.Contains(s, "/") {
+		return Target{}, errors.New("a host is [user@]host[:port], without a password or a path")
 	}
 	port := ""
 	switch {

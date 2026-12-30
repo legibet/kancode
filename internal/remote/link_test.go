@@ -187,7 +187,7 @@ func TestOneRoundTripPerCall(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		srv, h := NewServer(&stubHost{}), NewHost("test", "run")
+		srv, h := NewServer(&stubHost{}), NewHost("test")
 		start := time.Now()
 		l, _ := attach(t, ctx, srv, h, delay)
 		defer l.cut()
@@ -227,7 +227,7 @@ func TestLostConnection(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stub := &stubHost{stat: make(chan struct{}), statEnd: make(chan error, 1)}
-		srv, h := NewServer(stub), NewHost("test", "run")
+		srv, h := NewServer(stub), NewHost("test")
 		l, lost := attach(t, ctx, srv, h, delay)
 		defer l.cut()
 
@@ -264,7 +264,7 @@ func TestWriteWithLostAnswer(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stub := &stubHost{}
-		srv, h := NewServer(stub), NewHost("test", "run")
+		srv, h := NewServer(stub), NewHost("test")
 		l, _ := attach(t, ctx, srv, h, delay)
 		defer l.cut()
 		l.mute.Store(true)
@@ -306,7 +306,7 @@ func TestServerKeepsWhatAClientLeft(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			stub := &stubHost{}
-			srv, h := NewServer(stub), NewHost("test", "run")
+			srv, h := NewServer(stub), NewHost("test")
 			var empty atomic.Bool
 			srv.Empty = func() { empty.Store(true) }
 
@@ -334,7 +334,7 @@ func TestServerKeepsWhatAClientLeft(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			stub := &stubHost{}
-			srv, h := NewServer(stub), NewHost("test", "run")
+			srv, h := NewServer(stub), NewHost("test")
 			var empty atomic.Bool
 			srv.Empty = func() { empty.Store(true) }
 
@@ -363,7 +363,7 @@ func TestWorktreeAcrossConnections(t *testing.T) {
 	}
 	srv := NewServer(local.New())
 	t.Cleanup(srv.Close)
-	h := NewHost("test", "run")
+	h := NewHost("test")
 	wt := h.Worktree(root, nil)
 	// watch watches until the list is want, or the connection ends.
 	watch := func(want ...string) error {
@@ -411,7 +411,7 @@ func TestWriteOfAnEndedConnectionIsNotMade(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stub := &stubHost{reading: make(chan struct{})}
-		srv, h := NewServer(stub), NewHost("test", "run")
+		srv, h := NewServer(stub), NewHost("test")
 		l, _ := attach(t, ctx, srv, h, delay)
 		defer l.cut()
 
@@ -483,5 +483,40 @@ func TestWorktreeCallsOutOfOrder(t *testing.T) {
 		}
 		cancel()
 		<-second
+	})
+}
+
+// A connection that answers nothing more, as one whose other end went
+// while this computer slept, is dropped by a probe as soon as the probe
+// gives up, and one that answers is left alone.
+func TestProbeDropsAConnectionThatAnswersNothing(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		srv, h := NewServer(&stubHost{}), NewHost("test")
+		l, lost := attach(t, ctx, srv, h, delay)
+		defer l.cut()
+
+		h.Probe(5 * time.Second)
+		select {
+		case <-lost:
+			t.Fatal("a probe dropped a connection that answers")
+		default:
+		}
+
+		l.mute.Store(true)
+		start := time.Now()
+		h.Probe(5 * time.Second)
+		select {
+		case <-lost:
+		default:
+			t.Fatal("the connection is still there")
+		}
+		if took := time.Since(start); took != 5*time.Second {
+			t.Errorf("the probe took %v, want its 5s", took)
+		}
+		if _, err := h.ReadFile(ctx, "/a", host.Hash{}); !errors.Is(err, host.ErrOffline) {
+			t.Errorf("a call after it: %v, want host.ErrOffline", err)
+		}
 	})
 }

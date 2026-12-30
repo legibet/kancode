@@ -22,7 +22,7 @@ func connect(t *testing.T, srv *Server, client string) *Host {
 		defer close(served)
 		_ = srv.Serve(ctx, b)
 	}()
-	h := NewHost(client, "run")
+	h := NewHost(client)
 	if _, err := h.Attach(t.Context(), a); err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +45,7 @@ func TestHost(t *testing.T) {
 func TestCallsFailOfflineWithoutAConnection(t *testing.T) {
 	srv := NewServer(local.New())
 	t.Cleanup(srv.Close)
-	h := NewHost("test", "run")
+	h := NewHost("test")
 	if _, err := h.Info(t.Context()); !errors.Is(err, host.ErrOffline) {
 		t.Errorf("before connecting: %v, want host.ErrOffline", err)
 	}

@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -58,12 +59,18 @@ type link struct {
 	// unasked says the attempt under way is the link's own, to connect
 	// again: what ssh asks in it is turned down, not put to a user in
 	// the middle of typing something else. declined says a question of
-	// the attempt was turned down, by the user or so.
-	unasked, declined bool
+	// the attempt was turned down, by the user or so, and answered that
+	// the user answered one.
+	unasked, declined, answered bool
+	left                        bool // the app is done with the machine (bye)
 }
 
-// errSignIn is why a machine is not connected again by itself.
-var errSignIn = errors.New("connecting again needs you to sign in")
+// Why a machine is not connected, in the app's words where ssh's would
+// mislead: it reports a question turned down as a failure of its own.
+var (
+	errSignIn   = errors.New("connecting again needs you to sign in")
+	errCanceled = errors.New("signing in was canceled")
+)
 
 // retryDelays are the waits between the attempts to connect again, the
 // last one from then on.
@@ -73,7 +80,7 @@ var retryDelays = []time.Duration{0, time.Second, 2 * time.Second, 5 * time.Seco
 // lost is made again unasked, for as long as that takes; a failure waits
 // for the user before the machine was ever connected, and once ssh asks
 // something: connecting again as the user asks then puts ssh's questions
-// to them.
+// to them, and what they answer failing is theirs to see.
 func (l *link) run(ctx context.Context) {
 	dialer := &remote.Dialer{
 		Servers: remote.Servers{Dir: os.Getenv("KANCODE_SERVER_DIR"), Cache: userFile("Servers")},
@@ -94,11 +101,22 @@ func (l *link) run(ctx context.Context) {
 		l.set(connState{phase: phase, step: "Connecting…"})
 		dialer.Progress = func(step string, done float64) { l.set(connState{phase: phase, step: step, done: done}) }
 		l.mu.Lock()
-		l.unasked, l.declined = !asked, false
+		left := l.left
+		l.unasked, l.declined, l.answered = !asked, false, false
 		l.mu.Unlock()
+		if left {
+			return
+		}
 		lost, err := l.connect(ctx, dialer)
 		if ctx.Err() != nil {
 			return
+		}
+		if asked || err == nil {
+			// Asked for again while it was being done.
+			select {
+			case <-l.retry:
+			default:
+			}
 		}
 		if err == nil {
 			was, asked, attempt = true, false, 0
@@ -109,14 +127,20 @@ func (l *link) run(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			}
+			l.mu.Lock()
+			l.declined, l.answered = false, false
+			l.mu.Unlock()
 			err = host.ErrOffline
 		}
 		l.mu.Lock()
-		declined := l.declined
+		declined, answered := l.declined, l.answered
 		l.mu.Unlock()
-		if !was || declined {
-			if declined && !asked {
+		if !was || declined || answered {
+			switch {
+			case declined && !asked:
 				err = errSignIn
+			case declined:
+				err = errCanceled
 			}
 			l.set(connState{phase: connFailed, err: err})
 			select {
@@ -173,19 +197,22 @@ func (l *link) ask(q remote.Question) (string, bool) {
 	}
 	got := make(chan answer, 1)
 	l.m.app.post(func() {
+		// In the window the user is at, if it is one of the machine's.
 		ws := l.m.windows()
-		if len(ws) == 0 {
-			got <- answer{}
-			return
+		w := l.m.app.focused
+		if !slices.Contains(ws, w) {
+			if len(ws) == 0 {
+				got <- answer{}
+				return
+			}
+			w = ws[len(ws)-1]
 		}
-		ws[len(ws)-1].askSSH(q, func(text string, ok bool) { got <- answer{text, ok} })
+		w.askSSH(q, func(text string, ok bool) { got <- answer{text, ok} })
 	})
 	a := <-got
-	if !a.ok {
-		l.mu.Lock()
-		l.declined = true
-		l.mu.Unlock()
-	}
+	l.mu.Lock()
+	l.declined, l.answered = !a.ok, a.ok
+	l.mu.Unlock()
 	return a.text, a.ok
 }
 
@@ -278,7 +305,10 @@ func (a *App) remoteMachine(t remote.Target) *machine {
 		a.state.Client = rand.Text()
 		a.saveSoon()
 	}
-	h := remote.NewHost(a.state.Client, a.run)
+	// The server knows this KanCode's connections to the machine by the
+	// two names: it may be reached as another target too, which is
+	// another machine here.
+	h := remote.NewHost(a.state.Client + " " + id)
 	m := newMachine(a, h, filepath.Join(dir, "Backups"), filepath.Join(dir, "History"))
 	m.id = id
 	ctx, stop := context.WithCancel(context.Background())
@@ -310,6 +340,11 @@ func (a *App) left(m *machine) {
 // bye tells the server the app is done with the machine, and ends the
 // connection.
 func (l *link) bye() {
+	// No connection is made from here on: one made as the server is
+	// told would be for it to keep.
+	l.mu.Lock()
+	l.left = true
+	l.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	l.host.Bye(ctx)

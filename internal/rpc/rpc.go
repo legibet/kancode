@@ -27,7 +27,10 @@
 // in order goes through one call. A method takes what its caller sends
 // while it runs, as what is typed into a terminal, from at most one
 // argument of a type <-chan T: the values the caller's channel gives
-// (Client.Pipe), in order.
+// (Client.Pipe), in order. Such a method receives from the channel for
+// as long as it runs: the caller giving up reaches it behind what the
+// caller sent before, so one that stopped taking that would not hear of
+// it until the connection closes.
 package rpc
 
 import (
@@ -382,7 +385,8 @@ func (c *Client) Stream(ctx context.Context, method string, args []any, emit any
 
 // Pipe calls method as Stream does, and sends it the values feed gives,
 // a channel of the T of the method's <-chan T, in order, for as long as
-// the call runs. A value taken from feed as the call ends may be lost.
+// the call runs. A value taken from feed as the call ends may be lost;
+// none is taken once Pipe has returned.
 func (c *Client) Pipe(ctx context.Context, method string, args []any, feed, emit any, results ...any) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -439,9 +443,16 @@ func (c *Client) Pipe(ctx context.Context, method string, args []any, feed, emit
 		// What is fed goes after the arguments, by the encoder that sent
 		// them, which nothing else uses from here on. A value that can't
 		// be sent ends the call: closing the stream ends the method.
-		done := make(chan struct{})
-		defer close(done)
+		done, stopped := make(chan struct{}), make(chan struct{})
+		// Before the call returns, the stream closed for one that waits
+		// to write.
+		defer func() {
+			close(done)
+			st.Close()
+			<-stopped
+		}()
 		go func() {
+			defer close(stopped)
 			cases := []reflect.SelectCase{
 				{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(feed)},
 				{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(done)},

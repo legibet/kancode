@@ -43,10 +43,14 @@ func TestParseTarget(t *testing.T) {
 			t.Errorf("ParseTarget(%q) = %+v (%q), %v, want %+v (%q)", tc.in, got, got.String(), err, tc.want, tc.str)
 		}
 	}
-	for _, in := range []string{"", "me@", "-oProxyCommand=x", "-l@box", "box:0", "box:port", "box; rm -rf", "a b"} {
+	for _, in := range []string{"", "me@", "-oProxyCommand=x", "-l@box", "box:0", "box:port", "box; rm -rf", "a b", "box/srv", "me@box/srv"} {
 		if got, err := ParseTarget(in); err == nil {
 			t.Errorf("ParseTarget(%q) = %+v, want an error", in, got)
 		}
+	}
+	// A password is no part of a target, nor of why it is none.
+	if got, err := ParseTarget("ssh://me:hunter2@box"); err == nil || strings.Contains(err.Error(), "hunter2") {
+		t.Errorf("ParseTarget with a password = %+v, %v", got, err)
 	}
 }
 
@@ -106,7 +110,7 @@ func TestSSH(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
-	h := NewHost("test", time.Now().Format("150405.000"))
+	h := NewHost("test")
 	start := time.Now()
 	conn, err := dialer.Dial(ctx, target)
 	if err != nil {
@@ -153,7 +157,7 @@ func TestSSH(t *testing.T) {
 	watch("sub/a.txt")
 
 	// A terminal: the user's shell on the machine, whichever it is.
-	rt := h.OpenTerminal(root)
+	rt := h.OpenTerminal(root, terminal.CursorBlock)
 	screen, err := terminal.New(terminal.Options{Conn: rt, ResizeByConn: true, NoExitMessage: true})
 	if err != nil {
 		t.Fatal(err)
@@ -208,7 +212,34 @@ func TestSSH(t *testing.T) {
 	if err := h.Remove(ctx, root); err != nil {
 		t.Error(err)
 	}
+
+	// Done with the machine: what ran in the terminal ends with it, as
+	// another client's terminal there finds.
+	_, _ = rt.Write([]byte("sleep 98765\n"))
+	shows("sleep 98765")
 	h.Bye(ctx)
+	other := NewHost("test-after")
+	conn, err = dialer.Dial(ctx, target)
+	if err != nil {
+		t.Fatalf("Dial after the goodbye: %v", err)
+	}
+	if _, err := other.Attach(ctx, conn); err != nil {
+		t.Fatalf("Attach after the goodbye: %v", err)
+	}
+	defer other.Bye(ctx)
+	rt = other.OpenTerminal(info.Home, terminal.CursorBlock)
+	screen, err = terminal.New(terminal.Options{Conn: rt, ResizeByConn: true, NoExitMessage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer screen.Close()
+	rt.Show(screen.Resize)
+	_ = rt.ResizePixels(80, 24, 8, 16)
+	// By sh, whatever the user's shell: it waits a moment for the
+	// command to have ended. The pattern does not match itself, in the
+	// command line of the sh that looks.
+	_, _ = rt.Write([]byte(`sh -c 'i=0; while pgrep -f "[s]leep 98765" >/dev/null && [ $i -lt 50 ]; do sleep 0.1; i=$((i+1)); done; pgrep -f "[s]leep 98765" >/dev/null && echo goes-on-$((1+1)) || echo ended-$((2+2))'` + "\n"))
+	shows("ended-4")
 }
 
 func yesNo(b bool) string {

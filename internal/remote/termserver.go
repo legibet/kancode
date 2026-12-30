@@ -17,7 +17,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/creack/pty"
 	"github.com/egoist/mygo/plugins/terminal"
 )
 
@@ -38,10 +37,6 @@ import (
 // queued.
 
 const (
-	// termScrollback is about how many bytes of rows a server's terminal
-	// keeps above its screen: what a client's is given as it starts over,
-	// on a resize or as another window takes the terminal.
-	termScrollback = 2 << 20
 	// termChunk is the most of a frame sent at once, and termWindow how
 	// much may wait for the client to acknowledge before the next frame
 	// is held back.
@@ -67,10 +62,12 @@ type termSession struct {
 	term   *terminal.Terminal
 	mirror *terminal.Mirror
 	cmd    *exec.Cmd
-	wake   chan struct{} // there may be something to send
-	typed  chan struct{} // a key was typed
-	done   chan struct{} // closed with the session
-	reaped chan struct{} // closed once the program ended and was waited for
+	pty    *os.File        // the terminal's other end
+	ending *sync.WaitGroup // counts the session from its closing until its program ended
+	wake   chan struct{}   // there may be something to send
+	typed  chan struct{}   // a key was typed
+	done   chan struct{}   // closed with the session
+	reaped chan struct{}   // closed once the program ended and was waited for
 
 	// passed is how many rows may have scrolled by since the last frame,
 	// and chunk how many of them with the output read last, which the
@@ -91,7 +88,7 @@ type termSession struct {
 	restart, resend bool
 	dirty           bool      // the screen may differ from the last frame
 	size            *TermSize // asked for, and not taken yet
-	after           []byte    // what follows the next frame
+	after           []byte    // follows the next frame: the directory the shell reported last
 	seq             uint64    // the last chunk made
 	unacked         []TermOutput
 	unackedN        int
@@ -139,13 +136,10 @@ func (c *ptyConn) ResizePixels(cols, rows, cellWidth, cellHeight int) error {
 	return setWinsize(c.f, TermSize{cols, rows, cellWidth, cellHeight})
 }
 
-func winsize(z TermSize) *pty.Winsize {
-	return &pty.Winsize{Cols: uint16(z.Cols), Rows: uint16(z.Rows), X: uint16(z.Cols * z.CellWidth), Y: uint16(z.Rows * z.CellHeight)}
-}
-
 // startTerminal starts the user's shell in dir, as a login shell, in a
-// terminal of the size and colors a's client shows it with.
-func startTerminal(a TermAttach) (*termSession, error) {
+// terminal of the size and colors a's client shows it with. ending
+// counts the terminals whose programs are still to end.
+func startTerminal(a TermAttach, ending *sync.WaitGroup) (*termSession, error) {
 	if err := terminal.Load(); err != nil {
 		return nil, err
 	}
@@ -167,12 +161,12 @@ func startTerminal(a TermAttach) (*termSession, error) {
 	if size.Cols <= 0 || size.Rows <= 0 {
 		size.Cols, size.Rows = 80, 24
 	}
-	f, err := pty.StartWithSize(cmd, winsize(size))
+	f, err := startPTY(cmd, size)
 	if err != nil {
 		return nil, err
 	}
 	t := &termSession{
-		cmd: cmd, wake: make(chan struct{}, 1), typed: make(chan struct{}, 1),
+		cmd: cmd, pty: f, ending: ending, wake: make(chan struct{}, 1), typed: make(chan struct{}, 1),
 		done: make(chan struct{}), reaped: make(chan struct{}), restart: true,
 	}
 	t.cols.Store(int64(size.Cols))
@@ -180,7 +174,9 @@ func startTerminal(a TermAttach) (*termSession, error) {
 	t.term, err = terminal.New(terminal.Options{
 		Conn:          conn,
 		NoExitMessage: true,
-		Scrollback:    termScrollback,
+		// What a program that sets the cursor's shape back gets: the
+		// client's, which the frames then name.
+		Cursor: a.Cursor,
 		// A program reading the clipboard is answered by the client's
 		// terminal, which decides as for a program of its own computer.
 		ClipboardRead: terminal.ClipboardForward,
@@ -188,7 +184,7 @@ func startTerminal(a TermAttach) (*termSession, error) {
 		// shows: it follows the frames as the shell wrote it.
 		OnDirChange: func(dir string) {
 			t.mu.Lock()
-			t.after = fmt.Appendf(t.after, "\x1b]7;%s\x1b\\", (&url.URL{Scheme: "file", Path: dir}).String())
+			t.after = fmt.Appendf(nil, "\x1b]7;%s\x1b\\", (&url.URL{Scheme: "file", Path: dir}).String())
 			t.dirty = true
 			t.mu.Unlock()
 			t.poke()
@@ -240,19 +236,32 @@ func (t *termSession) output() {
 	t.poke()
 }
 
-// running reports whether the terminal's program still runs.
+// running reports whether a command runs in the terminal's shell: one
+// the shell put in the foreground, as it does all but those it is told
+// to run in the background.
 func (t *termSession) running() bool {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	return !t.exited && !t.closed
+	over := t.exited || t.closed
+	t.mu.Unlock()
+	if over {
+		return false
+	}
+	group := foreground(t.pty)
+	return group != 0 && group != t.cmd.Process.Pid
 }
 
 // attach has the terminal send to emit from now on, in place of whoever
-// it sent to, and returns what ends that. A client that has chunks of
-// the stream as it stands goes on from them; another screen, or one that
-// missed some, starts over.
-func (t *termSession) attach(a TermAttach, emit func(TermOutput)) (detach func()) {
+// it sent to, and returns what ends that, or nil when live reports that
+// the connection asking is no longer its client's: the one made since
+// may have attached, which a late call is not to undo. A client that has
+// chunks of the stream as it stands goes on from them; another screen,
+// or one that missed some, starts over.
+func (t *termSession) attach(a TermAttach, emit func(TermOutput), live func() bool) (detach func()) {
 	t.mu.Lock()
+	if !live() {
+		t.mu.Unlock()
+		return nil
+	}
 	t.attached++
 	mine := t.attached
 	t.emit, t.told = emit, false
@@ -340,7 +349,7 @@ func (t *termSession) pace() {
 // and is sent again, or starts over, with the step after.
 func (t *termSession) step(last *time.Time, took *time.Duration) bool {
 	t.mu.Lock()
-	emit := t.emit
+	emit, attached := t.emit, t.attached
 	switch {
 	case emit == nil || t.closed:
 		t.mu.Unlock()
@@ -375,6 +384,11 @@ func (t *termSession) step(last *time.Time, took *time.Duration) bool {
 	}
 
 	t.mu.Lock()
+	if t.attached != attached {
+		// Another client attached meanwhile: what it asked for is its.
+		t.mu.Unlock()
+		return true
+	}
 	restart, size, after := t.restart, t.size, t.after
 	t.restart, t.dirty, t.size, t.after = false, false, nil, nil
 	t.mu.Unlock()
@@ -402,7 +416,9 @@ func (t *termSession) step(last *time.Time, took *time.Duration) bool {
 		// nothing more.
 		t.mu.Lock()
 		t.restart, t.dirty = t.restart || restart, true
-		t.after = append(after, t.after...)
+		if t.after == nil {
+			t.after = after
+		}
 		t.mu.Unlock()
 		time.AfterFunc(100*time.Millisecond, t.poke)
 		return false
@@ -465,9 +481,12 @@ func (t *termSession) dir() string {
 	return dir
 }
 
-// close ends the terminal and its program: closing the terminal hangs
-// the program's terminal up, and a program that goes on all the same is
-// killed.
+// close ends the terminal and its programs: closing the terminal hangs
+// it up, which the shell and the command it runs are told (SIGHUP), and
+// those that go on all the same are killed. What a shell took off the
+// terminal goes on, as it would after any terminal: the jobs it runs in
+// the background, unless it ends them itself, and those started with
+// nohup.
 func (t *termSession) close() {
 	t.mu.Lock()
 	if t.closed {
@@ -477,31 +496,51 @@ func (t *termSession) close() {
 	t.closed = true
 	t.mu.Unlock()
 	close(t.done)
+	shell := t.cmd.Process.Pid
+	running := foreground(t.pty)
 	t.mirror.Close()
 	t.term.Close()
-	go func() {
+	t.ending.Go(func() {
 		select {
 		case <-t.reaped:
 		case <-time.After(termKill):
-			killGroup(t.cmd.Process.Pid)
 		}
-	}()
+		if running != 0 && running != shell {
+			killGroup(running, shell)
+		}
+		select {
+		case <-t.reaped:
+			return // its number may be another's by now
+		default:
+		}
+		killGroup(shell, shell)
+		<-t.reaped
+	})
 }
 
 // ErrNoTerminal is the failure of attaching to a terminal the server
 // does not keep: its server ended since, or let go of it.
 var ErrNoTerminal = errors.New("the terminal is gone")
 
-// terminalService is a client's terminals.
-type terminalService struct{ c *client }
+// terminalService is a client's terminals, over the connection numbered
+// conn.
+type terminalService struct {
+	c    *client
+	conn uint64
+}
+
+// live reports whether the service's connection is the client's still.
+func (s terminalService) live() bool { return s.c.conn.Load() == s.conn }
 
 // get returns the client's terminal a names, starting it when a says so
-// and there is none of that number, unless the client closed it.
+// and there is none of that number, unless the client closed it. A
+// connection the client replaced starts none: the one made since has
+// told which terminals are open (Keep), and would not hear of this one.
 func (s terminalService) get(a TermAttach) (*termSession, error) {
 	c := s.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.gone {
+	if c.gone || !s.live() {
 		return nil, context.Canceled
 	}
 	if t := c.terminals[a.ID]; t != nil {
@@ -510,7 +549,7 @@ func (s terminalService) get(a TermAttach) (*termSession, error) {
 	if !a.Start || c.closedTerminals[a.ID] {
 		return nil, ErrNoTerminal
 	}
-	t, err := startTerminal(a)
+	t, err := startTerminal(a, c.ending)
 	if err != nil {
 		return nil, err
 	}
@@ -526,7 +565,11 @@ func (s terminalService) Attach(ctx context.Context, a TermAttach, in <-chan Ter
 	if err != nil {
 		return err
 	}
-	defer t.attach(a, emit)()
+	detach := t.attach(a, emit, s.live)
+	if detach == nil {
+		return context.Canceled
+	}
+	defer detach()
 	for {
 		select {
 		case m := <-in:

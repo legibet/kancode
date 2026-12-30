@@ -4,7 +4,6 @@ package app
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"io/fs"
 	"log"
@@ -47,11 +46,9 @@ type App struct {
 
 	// local is this computer, the machine of the projects on its disks
 	// and of KanCode's own files. remotes are the machines reached over
-	// SSH that have a window, by their id, and run names this run of the
-	// app to their servers.
+	// SSH that have a window, by their id.
 	local               *machine
 	remotes             map[string]*machine
-	run                 string
 	localHistoryEnabled *ui.Signal[bool]
 	timelineHideLocal   *ui.Signal[bool]
 	timelineHideGit     *ui.Signal[bool]
@@ -86,7 +83,6 @@ func Run() {
 	a.timelineHideGit = ui.NewSignal(a.state.TimelineHideGit)
 	a.local = newLocalMachine(a)
 	a.remotes = map[string]*machine{}
-	a.run = rand.Text()
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		a.openArgs(args, workingDir)
 	})
@@ -461,7 +457,8 @@ func (a *App) show(pl place, slot int) {
 		// the app started (below), which may show another since.
 		return
 	default:
-		if !restored && last != nil && last.empty() {
+		// A window waiting for its machine is that project's.
+		if !restored && last != nil && last.empty() && last.waiting == "" {
 			w = last
 		} else {
 			// A project the command line opens as the app starts, which

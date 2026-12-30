@@ -66,6 +66,15 @@ jobs:
           go-version-file: go.mod
       - name: Build
         run: go run ./scripts/build-server -release "${GITHUB_REF_NAME#v}" servers
+      - name: Verify the servers are the release's build
+        run: |
+          mkdir check
+          tar -xzf servers/kancode-server-linux-amd64.tar.gz -C check
+          build="$(check/kancode-server version)"
+          if [ "$build" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "The server is build $build, not ${GITHUB_REF_NAME#v}" >&2
+            exit 1
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: release-servers

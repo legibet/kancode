@@ -143,7 +143,10 @@ func serve(dir string) error {
 		time.Sleep(20 * time.Millisecond)
 	}
 	// The end of the SSH session that started the server is not its own.
-	signal.Ignore(syscall.SIGHUP)
+	// The hangup is taken and dropped, not ignored: what a process
+	// ignores, so do the programs it starts, and the shells of the
+	// server's terminals are to end at theirs.
+	signal.Notify(make(chan os.Signal, 1), syscall.SIGHUP)
 	go prune(dir)
 	// A socket left by a server that crashed answers no one.
 	if err := os.Remove(socketPath(dir)); err != nil && !errors.Is(err, os.ErrNotExist) {

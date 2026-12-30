@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"regexp"
@@ -86,8 +87,17 @@ func (sess *Session) startShell() *shell {
 		OnKey:    func(mods ui.Modifiers, key ui.Key) bool { return sess.win.terminalKey(sh.term, mods, key) },
 		OnExit: func(int) {
 			win.Update(func() {
+				// A terminal that ended otherwise than by its shell's leaving
+				// stays, to be read, and says why itself: those of a machine
+				// whose server is gone end together, and a dialog for each
+				// would be in the way of all.
 				if sh.far != nil && sh.far.Err() != nil {
-					sess.win.showError("The terminal ended", sh.far.Err())
+					why := "The terminal on " + sess.machine.title() + " has ended"
+					if err := sh.far.Err(); !errors.Is(err, remote.ErrNoTerminal) {
+						why = "The terminal on " + sess.machine.title() + " failed: " + err.Error()
+					}
+					sh.term.Feed([]byte("\r\n\x1b[0;2m[" + why + "]\x1b[0m\r\n"))
+					return
 				}
 				sess.shellExited(sh)
 			})
@@ -98,7 +108,7 @@ func (sess *Session) startShell() *shell {
 	// connection is away, and whose screen is the server's to size and
 	// to clear.
 	if l := sess.machine.link; l != nil {
-		sh.far = l.host.OpenTerminal(sess.root)
+		sh.far = l.host.OpenTerminal(sess.root, opts.Cursor)
 		opts.Conn, opts.ResizeByConn = sh.far, true
 		opts.OnClear = func(terminal.Clear) bool {
 			sh.far.Clear()

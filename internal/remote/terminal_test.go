@@ -4,10 +4,14 @@ package remote
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -59,13 +63,13 @@ func terminals(t *testing.T) (*Server, *Host) {
 	t.Setenv("PS1", "$ ")
 	srv := NewServer(local.New())
 	t.Cleanup(srv.Close)
-	return srv, NewHost("test", "run")
+	return srv, NewHost("test")
 }
 
 func show(t *testing.T, h *Host, dir string) *shown {
 	t.Helper()
-	rt := h.OpenTerminal(dir)
-	screen, err := terminal.New(terminal.Options{Conn: rt, ResizeByConn: true, NoExitMessage: true})
+	rt := h.OpenTerminal(dir, terminal.CursorBar)
+	screen, err := terminal.New(terminal.Options{Conn: rt, ResizeByConn: true, NoExitMessage: true, Cursor: terminal.CursorBar})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,30 +165,163 @@ func TestTerminalKeepsItsScrollback(t *testing.T) {
 	}
 }
 
+// job runs a command in the terminal's shell that tells its process and
+// then sleeps, and returns the process: before, what has the shell and
+// what it starts ignore their terminal's hanging up.
+func (s *shown) job(t *testing.T, before string) int {
+	t.Helper()
+	s.typeLine(before + "sh -c 'echo pid-$$-; exec sleep 1000'")
+	var m []string
+	deadline := time.Now().Add(10 * time.Second)
+	for m == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("the job did not start:\n%s", s.screen.Text())
+		}
+		time.Sleep(5 * time.Millisecond)
+		m = regexp.MustCompile(`pid-(\d+)-`).FindStringSubmatch(s.screen.Text())
+	}
+	pid, _ := strconv.Atoi(m[1])
+	return pid
+}
+
+// gone waits for the process to have ended.
+func gone(t *testing.T, pid int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for syscall.Kill(pid, 0) == nil {
+		if time.Now().After(deadline) {
+			t.Fatalf("process %d goes on", pid)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// session returns the server's terminal that s shows, of the client
+// named test.
+func (s *shown) session(srv *Server) (*client, *termSession) {
+	srv.mu.Lock()
+	c := srv.clients["test"]
+	srv.mu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c, c.terminals[s.id]
+}
+
+// Closing a terminal hangs it up: its shell and the command that runs in
+// it end at once, without being killed.
 func TestClosingATerminalEndsItsProgram(t *testing.T) {
 	srv, h := terminals(t)
 	attachTo(t, srv, h)
 	s := show(t, h, t.TempDir())
-	s.typeLine("echo up-$((4+4)); sleep 1000")
-	s.await(t, "up-8")
-	srv.mu.Lock()
-	c := srv.clients["test"]
-	srv.mu.Unlock()
-	if !c.busy() {
-		t.Error("a client whose terminal runs a program is not busy")
+	s.await(t, "$")
+	c, session := s.session(srv)
+	if c.busy() {
+		t.Error("a client whose terminal's shell waits for a command is busy")
 	}
-	c.mu.Lock()
-	session := c.terminals[s.id]
-	c.mu.Unlock()
+	pid := s.job(t, "")
+	if !c.busy() {
+		t.Error("a client whose terminal runs a command is not busy")
+	}
 
+	start := time.Now()
 	s.screen.Close()
 	select {
 	case <-session.reaped:
 	case <-time.After(10 * time.Second):
-		t.Fatal("the program outlived its terminal")
+		t.Fatal("the shell outlived its terminal")
+	}
+	gone(t, pid)
+	if took := time.Since(start); took >= termKill {
+		t.Errorf("ended after %v: killed, not hung up", took)
 	}
 	if c.busy() {
 		t.Error("the client is still busy")
+	}
+}
+
+// A server closes once the programs of its terminals have ended, those
+// that ignore the hangup killed.
+func TestServerCloseEndsProgramsThatIgnoreTheHangup(t *testing.T) {
+	srv, h := terminals(t)
+	attachTo(t, srv, h)
+	s := show(t, h, t.TempDir())
+	pid := s.job(t, "trap '' HUP; ")
+	_, session := s.session(srv)
+
+	srv.Close()
+	select {
+	case <-session.reaped:
+	default:
+		t.Error("the server closed before the shell ended")
+	}
+	gone(t, pid)
+}
+
+// A call of a connection the client replaced, arriving late, neither
+// starts a terminal nor takes one from the connection made since.
+func TestTerminalIsNotTakenByAConnectionReplaced(t *testing.T) {
+	srv, h := terminals(t)
+	attachTo(t, srv, h)
+	s := show(t, h, t.TempDir())
+	s.typeLine("echo a-$((1+2))")
+	s.await(t, "a-3")
+	c, _ := s.session(srv)
+	late := terminalService{c, c.conn.Load() - 1}
+	emit := func(TermOutput) { t.Error("sent to the connection replaced") }
+
+	if err := late.Attach(t.Context(), TermAttach{ID: s.id}, nil, emit); !errors.Is(err, context.Canceled) {
+		t.Errorf("attaching late: %v", err)
+	}
+	if err := late.Attach(t.Context(), TermAttach{ID: s.id + 1, Start: true, Dir: t.TempDir()}, nil, emit); !errors.Is(err, context.Canceled) {
+		t.Errorf("starting late: %v", err)
+	}
+	c.mu.Lock()
+	n := len(c.terminals)
+	c.mu.Unlock()
+	if n != 1 {
+		t.Errorf("the client has %d terminals, want the one", n)
+	}
+	s.typeLine("echo b-$((2+2))")
+	s.await(t, "b-4")
+}
+
+// What is typed into a terminal opened while there is no connection
+// waits for its shell, which starts with the next one.
+func TestTerminalOpenedWithoutAConnectionTakesWhatIsTyped(t *testing.T) {
+	srv, h := terminals(t)
+	cut := attachTo(t, srv, h)
+	cut()
+	s := show(t, h, t.TempDir())
+	s.typeLine("echo late-$((5+5))")
+	time.Sleep(300 * time.Millisecond) // past its wait for a size, to where it would attach
+	attachTo(t, srv, h)
+	s.await(t, "late-10")
+}
+
+// A host made anew, as the window of a machine closed without a
+// connection opens again, starts with nothing of the one before, whose
+// terminals end.
+func TestAnotherHostOfTheClientStartsWithNothing(t *testing.T) {
+	srv, h := terminals(t)
+	cut := attachTo(t, srv, h)
+	s := show(t, h, t.TempDir())
+	s.typeLine("echo a-$((1+2))")
+	s.await(t, "a-3")
+	_, before := s.session(srv)
+	cut() // without a word
+
+	next := NewHost("test")
+	attachTo(t, srv, next)
+	select {
+	case <-before.reaped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the terminal of the host before goes on")
+	}
+	s2 := show(t, next, t.TempDir())
+	s2.typeLine("echo b-$((2+2))")
+	s2.await(t, "b-4")
+	if text := s2.screen.Text(); strings.Contains(text, "a-3") {
+		t.Errorf("the host's first terminal shows that of the host before:\n%s", text)
 	}
 }
 

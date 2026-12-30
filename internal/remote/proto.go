@@ -30,13 +30,13 @@ var Build = "dev"
 // hello is what a client says first on a connection, in one line of JSON,
 // and welcome what the server answers, before the calls.
 type hello struct {
-	// Client names the KanCode connecting, the same each time it does,
-	// and Run the run of it: what the server keeps for a client is found
-	// by the first, and is of no use to another run, as one after a
-	// crash, which starts with nothing.
-	Client string `json:"client"`
-	Run    string `json:"run"`
-	Build  string `json:"build"`
+	// Client names what connects, the same each time it does, and
+	// Session the Host it connects for: what the server keeps for a
+	// client is found by the first, and is of no use to another session,
+	// as one after a crash, which starts with nothing.
+	Client  string `json:"client"`
+	Session string `json:"session"`
+	Build   string `json:"build"`
 }
 
 type welcome struct {
@@ -135,8 +135,8 @@ func init() {
 const greetTime = 20 * time.Second
 
 // greet says hello on conn and reads the server's answer.
-func greet(conn io.ReadWriter, client, run string) error {
-	if err := sendLine(conn, hello{Client: client, Run: run, Build: Build}); err != nil {
+func greet(conn io.ReadWriter, client, session string) error {
+	if err := sendLine(conn, hello{Client: client, Session: session, Build: Build}); err != nil {
 		return err
 	}
 	var w welcome

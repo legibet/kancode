@@ -3,8 +3,8 @@ package remote
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"errors"
-	"fmt"
 	"io"
 	"maps"
 	"slices"
@@ -26,8 +26,8 @@ import (
 // (Attach); what was made of it, as a Repo or a Worktree, goes on with
 // the next.
 type Host struct {
-	client, run string        // name this KanCode, and this run of it, to the server
-	worktrees   atomic.Uint64 // numbers the worktrees made
+	client, session string        // name what connects, and this host, to the server
+	worktrees       atomic.Uint64 // numbers the worktrees made
 
 	mu      sync.Mutex
 	conn    *rpc.Client   // nil while not connected
@@ -40,12 +40,14 @@ type Host struct {
 
 var _ host.Host = (*Host)(nil)
 
-// NewHost returns a host not connected yet. client names this KanCode
-// to the server, the same whenever it runs, and run this run of it: the
-// server keeps what the host has it scan and run under the first, and
-// lets go of what another run left.
-func NewHost(client, run string) *Host {
-	return &Host{client: client, run: run, changed: make(chan struct{}), terminals: map[uint64]*Terminal{}}
+// NewHost returns a host not connected yet. client names what connects
+// to the server, the same whenever KanCode runs and for nothing else
+// that connects to it: the server keeps what the host has it scan and
+// run under that name, for the host's next connection, and lets go of
+// what a host before this one left there, which nothing reaches any
+// more.
+func NewHost(client string) *Host {
+	return &Host{client: client, session: rand.Text(), changed: make(chan struct{}), terminals: map[uint64]*Terminal{}}
 }
 
 // Attach connects the host to its server over conn, in place of the
@@ -54,7 +56,7 @@ func NewHost(client, run string) *Host {
 func (h *Host) Attach(ctx context.Context, conn io.ReadWriteCloser) (lost <-chan struct{}, err error) {
 	ctx, cancel := context.WithTimeout(ctx, greetTime)
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
-	err = greet(conn, h.client, h.run)
+	err = greet(conn, h.client, h.session)
 	if !stop() {
 		err = cmp.Or(context.Cause(ctx), err)
 	}
@@ -78,6 +80,16 @@ func (h *Host) Attach(ctx context.Context, conn io.ReadWriteCloser) (lost <-chan
 	if old != nil {
 		old.Close()
 	}
+	// A connection lost is none: what waits for one, as a terminal
+	// opened meanwhile, waits for the next.
+	go func() {
+		<-c.Done()
+		h.mu.Lock()
+		if h.conn == c {
+			h.conn = nil
+		}
+		h.mu.Unlock()
+	}()
 	// The terminals closed while there was no connection to say so end
 	// now. The terminals open attach by themselves.
 	if below > 1 {
@@ -111,6 +123,24 @@ func (h *Host) Bye(ctx context.Context) {
 	h.Detach()
 }
 
+// Probe drops the host's connection unless the server answers within
+// d. A connection whose other end went without a word, as while this
+// computer slept, is found dead by its own checks only after tens of
+// seconds, which whoever comes back to the window is not to wait out.
+func (h *Host) Probe(d time.Duration) {
+	h.mu.Lock()
+	c := h.conn
+	h.mu.Unlock()
+	if c == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	if err := c.Call(ctx, "Client.Ping", nil); errors.Is(err, context.DeadlineExceeded) {
+		c.Close()
+	}
+}
+
 // Detach closes the host's connection, if it has one.
 func (h *Host) Detach() {
 	h.mu.Lock()
@@ -132,12 +162,13 @@ func (h *Host) stream(ctx context.Context, method string, args []any, emit any, 
 	if c == nil {
 		return host.ErrOffline
 	}
+	// How the connection failed is not the caller's to tell a user.
 	err := c.Stream(ctx, method, args, emit, results...)
 	switch {
 	case errors.Is(err, rpc.ErrLost):
-		return fmt.Errorf("%w: %w", host.ErrUnanswered, err)
+		return host.ErrUnanswered
 	case errors.Is(err, rpc.ErrClosed):
-		return fmt.Errorf("%w: %w", host.ErrOffline, err)
+		return host.ErrOffline
 	}
 	return err
 }

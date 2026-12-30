@@ -73,6 +73,9 @@ type TermAttach struct {
 	Have   uint64
 	Size   TermSize
 	Colors *TermColors
+	// Cursor is the cursor of the terminal that shows this one, which a
+	// program that sets the cursor's shape back is to get.
+	Cursor terminal.CursorStyle
 }
 
 // TermInput is what a client sends a terminal it is attached to, any of:
@@ -121,10 +124,11 @@ const resizeDelay = 100 * time.Millisecond
 // while there is none the screen stays as it is and what is typed is
 // dropped, and with the next it goes on from where it was.
 type Terminal struct {
-	h    *Host
-	id   uint64
-	dir  string
-	stop context.CancelFunc
+	h      *Host
+	id     uint64
+	dir    string
+	cursor terminal.CursorStyle
+	stop   context.CancelFunc
 
 	shown  chan struct{} // closed by Show
 	resize func(cols, rows int)
@@ -161,11 +165,12 @@ type Terminal struct {
 }
 
 // OpenTerminal returns a terminal of the machine, a login shell started
-// in dir once the host is connected.
-func (h *Host) OpenTerminal(dir string) *Terminal {
+// in dir once the host is connected, for a terminal with the cursor
+// given to show.
+func (h *Host) OpenTerminal(dir string, cursor terminal.CursorStyle) *Terminal {
 	ctx, stop := context.WithCancel(context.Background())
 	t := &Terminal{
-		h: h, dir: dir, stop: stop,
+		h: h, dir: dir, cursor: cursor, stop: stop,
 		shown: make(chan struct{}), sized: make(chan struct{}), chunks: make(chan TermOutput, 8),
 		ended: make(chan struct{}), closed: make(chan struct{}), notify: make(chan struct{}, 1),
 	}
@@ -247,18 +252,26 @@ func (t *Terminal) attach(ctx context.Context, conn *rpc.Client) (exited bool, e
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	t.mu.Lock()
-	a := TermAttach{ID: t.id, Start: !t.begun, Dir: t.dir, Have: t.have, Size: t.size, Colors: t.colors}
+	a := TermAttach{ID: t.id, Start: !t.begun, Dir: t.dir, Have: t.have, Size: t.size, Colors: t.colors, Cursor: t.cursor}
 	t.away = false
 	// They go with the attaching.
 	t.pending.Size, t.pending.Colors, t.pending.Ack = nil, nil, 0
 	t.mu.Unlock()
+	feed, fed := make(chan TermInput), make(chan struct{})
+	// Nothing is taken to send over this connection once it has ended:
+	// what is typed then is the next one's. Typed to a terminal the
+	// server was not heard from yet, it still waits.
 	defer func() {
+		cancel()
+		<-fed
 		t.mu.Lock()
-		t.away, t.pending = true, TermInput{}
+		if t.begun {
+			t.away, t.pending = true, TermInput{}
+		}
 		t.mu.Unlock()
 	}()
-	feed := make(chan TermInput)
 	go func() {
+		defer close(fed)
 		for {
 			t.mu.Lock()
 			m := t.pending

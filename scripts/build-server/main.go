@@ -47,6 +47,11 @@ func main() {
 		log.Fatal(err)
 	}
 	sums := map[string]string{}
+	// The servers embed the manifest too, for the build they are: the
+	// one the apps name, or a client would take them for another's.
+	if *release != "" {
+		writeManifest(*release, nil)
+	}
 	for _, p := range platforms {
 		archive, err := build(p, libs[p])
 		if err != nil {
@@ -60,10 +65,16 @@ func main() {
 		fmt.Printf("kancode-server-%s.tar.gz  %.1f MB\n", p, float64(len(archive))/(1<<20))
 	}
 	if *release != "" {
-		manifest, _ := json.MarshalIndent(map[string]any{"build": *release, "sha256": sums}, "", "\t")
-		if err := os.WriteFile("internal/remote/servers.json", append(manifest, '\n'), 0o666); err != nil {
-			log.Fatal(err)
-		}
+		writeManifest(*release, sums)
+	}
+}
+
+// writeManifest writes the manifest the build embeds, of the release
+// and its archives' hashes.
+func writeManifest(release string, sums map[string]string) {
+	manifest, _ := json.MarshalIndent(map[string]any{"build": release, "sha256": sums}, "", "\t")
+	if err := os.WriteFile("internal/remote/servers.json", append(manifest, '\n'), 0o666); err != nil {
+		log.Fatal(err)
 	}
 }
 
