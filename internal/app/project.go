@@ -357,18 +357,27 @@ type recentProject struct {
 	key  string // projectKey
 	path string
 	name string
-	// dir is the folder holding it and shown its path, abbreviated, with
-	// the host of one on another machine.
-	dir, shown string
+	// dir is the folder holding it and shown its path, abbreviated, and
+	// host the machine of one on another, "" on this computer.
+	dir, shown, host string
 }
 
 // icon tells a project on another machine from those on this computer,
 // which it is listed among.
 func (p recentProject) icon() *ui.SVG {
-	if id, _ := splitKey(p.key); id != "" {
+	if p.host != "" {
 		return icServer
 	}
 	return icFolder
+}
+
+// on names where on the project's machine: the machine first, which a
+// row too short for both keeps.
+func (p recentProject) on(where string) string {
+	if p.host == "" {
+		return where
+	}
+	return p.host + " — " + where
 }
 
 // recentProjects returns the projects remembered, the window's own first,
@@ -392,14 +401,14 @@ func (a *App) recentProjects(w *Window) []recentProject {
 	for _, key := range keys {
 		p := recentProject{key: key, path: a.state.Projects[key].Shown}
 		id, root := splitKey(key)
-		m, paths, at := a.local, a.local.paths, ""
+		m, paths := a.local, a.local.paths
 		if id != "" {
 			// Its machine, unless connected, tells nothing of it here.
 			t, err := remote.ParseTarget(id)
 			if err != nil {
 				continue
 			}
-			m, paths, at = a.remotes[id], host.POSIX, " — "+t.String()
+			m, paths, p.host = a.remotes[id], host.POSIX, t.String()
 		}
 		if paths.Base(root) == ".git" { // a repository's common directory
 			root = paths.Dir(root)
@@ -408,7 +417,6 @@ func (a *App) recentProjects(w *Window) []recentProject {
 		if m != nil {
 			p.dir, p.shown = m.abbreviateHome(p.dir), m.abbreviateHome(p.shown)
 		}
-		p.dir, p.shown = p.dir+at, p.shown+at
 		list = append(list, p)
 	}
 	return list
@@ -480,7 +488,7 @@ func (w *Window) openRecent() {
 			list := func() {
 				var items []quickItem
 				for _, p := range shown {
-					it := quickItem{key: p.key, label: p.name, desc: p.dir, icon: p.icon()}
+					it := quickItem{key: p.key, label: p.name, desc: p.on(p.dir), icon: p.icon()}
 					if otherWindow(p.key) {
 						it.detail = "Other Window"
 					}

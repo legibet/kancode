@@ -257,7 +257,7 @@ func (w *Window) projectLists(done func()) {
 				done()
 				w.switchProject(p, newWindow)
 			}
-			ui.Row().Style(menuItem).Role(ui.RoleButton).Focusable().Label(p.name).Tooltip(p.shown).
+			ui.Row().Style(menuItem).Role(ui.RoleButton).Focusable().Label(p.name).Tooltip(p.on(p.shown)).
 				OnClick(func() { open(ui.Current().Modifiers() == ui.Cmd) }).
 				OnKey(func(ev ui.KeyEvent) bool {
 					if ev.Key == ui.KeyEnter && ev.Mods == ui.Cmd {
@@ -267,8 +267,14 @@ func (w *Window) projectLists(done func()) {
 					return false
 				}).
 				Children(func() {
+					// The machine of a project elsewhere is shown whole: the
+					// folder has the room left over, and the name gives way
+					// once there is none.
 					ui.Icon(p.icon()).Style(smallIconSize, muted, s.NoShrink(true))
-					ui.Text(p.name).Style(ellipsis, s.NoShrink(true), s.MaxWidth(150))
+					ui.Text(p.name).Style(ellipsis, s.MaxWidth(150))
+					if p.host != "" {
+						ui.Text(p.host).Style(small, muted, ellipsis, s.NoShrink(true), s.MaxWidth(180))
+					}
 					ui.Text(p.dir).Style(small, muted, ellipsis, s.Grow(1))
 				})
 		})
