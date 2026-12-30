@@ -508,21 +508,69 @@ func (w *Window) shownDocs() []*document.Document {
 	return docs
 }
 
-// moveTabs shows to in the text tabs of every window that showed from.
+// moveTabs shows to in the tabs of every window that showed from, each as
+// it showed from: in an editor, or as a Markdown preview. A tab whose
+// group shows to that way already gives way to that one, as a tab moved
+// into the group does.
 func (a *App) moveTabs(from, to *document.Document) {
 	for _, w := range a.windows {
 		for _, sess := range w.sessions {
 			for _, g := range sess.groups.Peek() {
-				tabs := slices.Clone(g.tabs.Peek())
-				for i, t := range tabs {
-					if t.doc == from {
-						to.Retain()
-						tabs[i] = sess.textTab(to, t.preview.Peek())
-						t.dispose()
-					}
-				}
-				g.tabs.Set(tabs)
+				sess.moveTabsOf(g, from, to)
 			}
 		}
+	}
+}
+
+func (sess *Session) moveTabsOf(g *Group, from, to *document.Document) {
+	old := g.tabs.Peek()
+	shows := map[tabKind]*Tab{} // to, by how
+	moves := false
+	for _, t := range old {
+		if t.doc == to {
+			shows[t.kind] = t
+		}
+		moves = moves || t.doc == from
+	}
+	if !moves {
+		return
+	}
+	chosen := ui.Untrack(g.active)
+	var focus *Tab
+	tabs := make([]*Tab, 0, len(old))
+	for _, t := range old {
+		if t.doc != from {
+			tabs = append(tabs, t)
+			continue
+		}
+		next := shows[t.kind]
+		switch {
+		case next != nil:
+			// Opened to stay, a preview tab stays.
+			if !t.preview.Peek() {
+				next.preview.Set(false)
+			}
+		case t.kind == tabMarkdown:
+			next = sess.markdownTab(to)
+		default:
+			to.Retain()
+			next = sess.textTab(to, t.preview.Peek())
+		}
+		if shows[t.kind] == nil {
+			shows[t.kind] = next
+			tabs = append(tabs, next)
+		}
+		if t == chosen {
+			chosen = next
+		}
+		if t.el.Valid() && t.el.FocusWithin() {
+			focus = next
+		}
+		t.dispose()
+	}
+	g.tabs.Set(tabs)
+	g.sel.Set(slices.Index(tabs, chosen))
+	if focus != nil {
+		focus.focus()
 	}
 }

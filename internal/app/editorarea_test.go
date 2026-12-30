@@ -453,3 +453,40 @@ func TestPreviewFollowsItsSource(t *testing.T) {
 		t.Fatal("the preview doesn't follow its source moved back beside it")
 	}
 }
+
+// Save As onto a file open in another document moves the tabs to that
+// one: beside a tab of it already in the group, the tab gives way to it,
+// and a Markdown preview stays one.
+func TestMoveTabsToAnOpenDocument(t *testing.T) {
+	sess := testSession(t)
+	g := sess.focused.Peek()
+	titles := func(g *Group) string {
+		var out []string
+		for _, t := range g.tabs.Peek() {
+			out = append(out, t.title())
+		}
+		return strings.Join(out, " | ")
+	}
+	a, b := openDoc(t, sess, "a.md", "a\n"), openDoc(t, sess, "b.md", "b\n")
+	sess.addDocTab(b, openOptions{})
+	imageTabs(sess, g, "x")
+	sess.addDocTab(a, openOptions{})
+	right := sess.addGroup(g)
+	right.add(sess.markdownTab(a), false)
+	a.Retain()
+	right.add(sess.textTab(a, false), false)
+
+	sess.win.app.moveTabs(a, b)
+	if got, want := titles(g), "b.md | x.png"; got != want {
+		t.Errorf("the group shows %q, want %q", got, want)
+	}
+	if chosen := ui.Untrack(g.active); chosen == nil || chosen.doc != b {
+		t.Errorf("the group's chosen tab is not the file's")
+	}
+	if got, want := titles(right), "Preview b.md | b.md"; got != want {
+		t.Errorf("the other group shows %q, want %q", got, want)
+	}
+	if n := sess.win.app.tabsOf(a); n != 0 {
+		t.Errorf("%d tabs still show the document saved elsewhere", n)
+	}
+}
