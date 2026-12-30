@@ -191,7 +191,8 @@ func TestWindowShowing(t *testing.T) {
 	plainWin := &Window{root: "/work"}
 	siteWin := &Window{root: "/work/site"}
 	a := &App{windows: []*Window{{}, repoWin, plainWin, siteWin}} // the first has no project
-	a.local = &machine{Host: local.New(), app: a, local: true}
+	// The paths are in the form the test writes them, on any system.
+	a.local = &machine{Host: local.New(), app: a, local: true, paths: host.POSIX}
 	for _, w := range a.windows {
 		w.machine = a.local
 	}

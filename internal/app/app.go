@@ -5,7 +5,6 @@ package app
 import (
 	"context"
 	"errors"
-	"io/fs"
 	"log"
 	"maps"
 	"os"
@@ -271,7 +270,9 @@ func (pl place) key() string {
 func (m *machine) locate(ctx context.Context, path string) (place, error) {
 	pl, err := m.Locate(ctx, path)
 	var at *editor.Pos
-	if errors.Is(err, fs.ErrNotExist) {
+	// Whatever the failure: Windows takes a name with colons for one no
+	// file can have, not for one of a file that isn't there.
+	if err != nil {
 		if p, pos := splitLineSuffix(path); pos != nil {
 			if fpl, ferr := m.Locate(ctx, p); ferr == nil && fpl.File != "" {
 				pl, at, err = fpl, pos, nil

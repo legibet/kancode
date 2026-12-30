@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"runtime"
 	"testing"
 
 	"github.com/legibet/kancode/internal/host"
@@ -37,6 +38,9 @@ func connect(t *testing.T, srv *Server, client string) *Host {
 // A machine behaves the same reached through its server as it does
 // directly.
 func TestHost(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the server runs on Linux and macOS: a remote machine's paths are POSIX")
+	}
 	srv := NewServer(local.New())
 	t.Cleanup(srv.Close)
 	hosttest.Run(t, func(t *testing.T) host.Host { return connect(t, srv, t.Name()) })

@@ -172,10 +172,12 @@ func testWatchFiles(t *testing.T, h host.Host) {
 				{"removing src/new.go", func() { remove(t, file) }, []string{"src/main.go"}},
 			} {
 				step.do()
-				// The hint and the listing come in either order.
+				// The hint and the listing come in either order. A hint
+				// covers what is beneath: Windows, which also tells that
+				// src itself changed, may hint at the root alone.
 				var hinted, listed bool
 				wt.until(t, "change of src and its listing after "+step.name, func(c host.Change) bool {
-					hinted = hinted || slices.Contains(c.Dirs, "src")
+					hinted = hinted || slices.Contains(c.Dirs, "src") || slices.Contains(c.Dirs, ".")
 					if c.Listed != nil {
 						listed = slices.Equal(c.Listed.Paths, step.want)
 					}

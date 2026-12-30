@@ -1394,6 +1394,7 @@ func TestSaveWithLostAnswerIsFoundOnReconnect(t *testing.T) {
 	if err := os.Chmod(p, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	mode := fileMode(t, p) // Windows keeps no bits to execute
 	e.files.offline, e.files.lostAnswer = true, true
 	if err := e.save(d, (*Document).Save); !errors.Is(err, host.ErrUnanswered) {
 		t.Fatalf("save: %v, want host.ErrUnanswered", err)
@@ -1411,7 +1412,7 @@ func TestSaveWithLostAnswerIsFoundOnReconnect(t *testing.T) {
 	if d.Dirty().Peek() || !d.Buffer().CanUndo() {
 		t.Errorf("once found on the file: dirty %v, can undo %v, want a saved document with its history", d.Dirty().Peek(), d.Buffer().CanUndo())
 	}
-	if len(saved) != 1 || string(saved[0].After) != "one\ntwo\n" || !saved[0].HasBefore || saved[0].Mode != 0o755 {
+	if len(saved) != 1 || string(saved[0].After) != "one\ntwo\n" || !saved[0].HasBefore || saved[0].Mode != mode {
 		t.Errorf("save events %+v, want one of the text saved, of a file that existed, with the file's mode", saved)
 	}
 	// And what is typed after saves over it without a conflict.
@@ -1530,4 +1531,15 @@ func TestSaveLostOrEditedSince(t *testing.T) {
 			t.Errorf("saving it: %v, want a conflict", err)
 		}
 	})
+}
+
+// fileMode returns the permissions of the file at path, as its system
+// keeps them.
+func fileMode(t *testing.T, path string) fs.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info.Mode().Perm()
 }

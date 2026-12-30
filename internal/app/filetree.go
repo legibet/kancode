@@ -196,15 +196,32 @@ func (t *fileTree) readOpen() {
 	}
 }
 
-// reload reads again the directory at rel, a hint of the watcher, if the
-// tree has read it; else the closest directory above it that it has read,
-// whose entries may be what changed.
+// reload reads again the directory at rel, if the tree has read it; else
+// the closest directory above it that it has read, whose entries may be
+// what changed.
 func (t *fileTree) reload(rel string) {
 	for rel != "" && t.dirs[rel] == nil {
 		rel = parentRel(rel)
 	}
 	if n := t.dirs[rel]; n != nil {
 		t.load(n)
+	}
+}
+
+// reloadUnder reads again what the tree has read of the directory at rel
+// and of those under it, as the watcher hints that something there
+// changed: a hint covers what is beneath it, and Windows, told that a
+// folder changed as a file in it does, hints at the folder above.
+func (t *fileTree) reloadUnder(rel string) {
+	t.reload(rel)
+	prefix := ""
+	if rel != "" {
+		prefix = rel + "/"
+	}
+	for at, n := range t.dirs {
+		if at != rel && strings.HasPrefix(at, prefix) {
+			t.load(n)
+		}
 	}
 }
 

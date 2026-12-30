@@ -227,3 +227,24 @@ func TestUnreadFolderSaysWhy(t *testing.T) {
 		t.Errorf("untracked signal reads: %+v", u)
 	}
 }
+
+// A hint of the watcher covers what is beneath it: the folders read
+// under the one it names are read again with it, and no others.
+func TestHintReloadsWhatIsBeneath(t *testing.T) {
+	tree := testSession(t).tree
+	dir := func(name string) host.DirEntry { return host.DirEntry{Name: name, Dir: true} }
+	list(tree, tree.root, dir("docs"), dir("pkg"))
+	docs, pkg := tree.root.child("docs"), tree.root.child("pkg")
+	list(tree, docs)
+	list(tree, pkg, dir("sub"), dir("unread"))
+	sub := pkg.child("sub")
+	list(tree, sub)
+
+	tree.reloadUnder("pkg")
+	if !pkg.loading || !sub.loading || docs.loading || tree.root.loading {
+		t.Errorf("hinted at pkg, reading pkg %v, pkg/sub %v, docs %v, the root %v", pkg.loading, sub.loading, docs.loading, tree.root.loading)
+	}
+	if n := pkg.child("unread"); n.loading {
+		t.Error("a folder never read is read for a hint")
+	}
+}

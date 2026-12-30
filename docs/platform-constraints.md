@@ -53,6 +53,7 @@ Empirical constraints verified against `github.com/egoist/mygo v1.0.0-beta.19`, 
 - **`mygo.WatchFiles`**:
   - Exact mode holds file snapshots and stops on `ErrWatchLimit` (default 65,536 on macOS, 8,192 elsewhere).
   - `HintsOnly` reports only directories and applies `Ignore` only to directories. On Linux it still allocates one inotify watch per directory, so `MaxEntries` counts directories and must be raised for large repos. Does not parse `.gitignore` or follow symlinks.
+  - A hint covers everything beneath its directory, and MyGo drops hints that another one covers. On Windows a file created or removed in `src` also reports `src` itself as changed, which hints at its parent: the watch then tells only `.` (seen in CI), so consumers must reread what they hold under a hinted directory (`fileTree.reloadUnder`).
   - Metadata-only changes (such as `chmod +x`): exact mode ignores them; `HintsOnly` reports them on macOS (verified) and Linux (`IN_ATTRIB`), not on Windows. Linux inotify backend supports `amd64`, `arm64`, and `loong64` only.
 - **Startup args and `fileAssociations`**:
   - Only regular files with registered extensions reach `OnOpenFiles` from command-line arguments; directories and extensionless files (`Makefile`) must be parsed from launch args and `OnSecondInstance` (which omits `argv[0]`). macOS `application:openURLs:` bypasses extension filtering.

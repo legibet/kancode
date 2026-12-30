@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/legibet/kancode/internal/host"
 )
@@ -267,6 +268,10 @@ func (*Host) Create(_ context.Context, path string, dir bool) error {
 		return os.Mkdir(path, 0o777)
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
+	if errors.Is(err, syscall.EISDIR) {
+		// What Windows says of a directory there.
+		return &fs.PathError{Op: "open", Path: path, Err: fs.ErrExist}
+	}
 	if err != nil {
 		return err
 	}

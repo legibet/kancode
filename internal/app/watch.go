@@ -106,7 +106,7 @@ func (sess *Session) closeWorktree() {
 }
 
 // changed handles what the worktree's watch tells: the file tree reads
-// again the directories it shows in which something changed, the
+// again the directories it shows in or under which something changed, the
 // documents of the files there check them, and Git state is read again.
 // A watch that failed marks the session's state stale, for the user to
 // refresh by hand, and reads the list of worktrees again, as does a
@@ -130,7 +130,7 @@ func (sess *Session) changed(c host.Change) {
 			rel = ""
 		}
 		dir := sess.abs(rel)
-		sess.tree.reload(rel)
+		sess.tree.reloadUnder(rel)
 		sess.machine.docs.CheckDir(dir)
 		sess.reloadImages(dir)
 	}
