@@ -119,7 +119,16 @@ func (h *Host) connection(ctx context.Context, not *rpc.Client) (*rpc.Client, er
 // Bye tells the server the client is done with the machine, for it to
 // let go of what it keeps for it, and closes the connection.
 func (h *Host) Bye(ctx context.Context) {
-	_ = h.do(ctx, "Client.Bye")
+	h.mu.Lock()
+	c := h.conn
+	h.mu.Unlock()
+	if c != nil {
+		// ctx ends the connection too: the call may wait to be sent,
+		// where it does not hear of ctx.
+		stop := context.AfterFunc(ctx, func() { c.Close() })
+		_ = c.Call(ctx, "Client.Bye", nil)
+		stop()
+	}
 	h.Detach()
 }
 

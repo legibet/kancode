@@ -136,6 +136,9 @@ func (d *Dialer) Dial(ctx context.Context, t Target) (io.ReadWriteCloser, error)
 	args = append(args, "--", dest, "sh -c '"+fmt.Sprintf(bootstrap, install)+"'")
 	cmd := exec.Command("ssh", args...)
 	hideWindow(cmd)
+	// What ssh started may outlive it holding what it says into, as the
+	// program it asks a question through, or a connection it shares.
+	cmd.WaitDelay = time.Second
 	if d.Askpass != nil {
 		cmd.Env = append(os.Environ(), d.Askpass...)
 	}

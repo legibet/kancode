@@ -27,7 +27,7 @@ Implementation: `internal/document`, `internal/localhistory`, `internal/local` (
 - Own writes are identified on watcher events by matching the updated baseline hash, never by suppressing events for a time window.
 - Save As replaces an existing file only after the user agreed. The system save panel asks that itself; for a file on another machine the write is checked against "no file there" and the app asks on the conflict the write reports, because a directory listing can be stale or name the file in another case.
 - Revert File and "Use Disk Version" keep the changes when the file cannot be read. Closing with Don't Save (`Document.Discard`) drops them even then, because the Hot Exit backup would otherwise bring them back; the text follows the file once it can be read again.
-- Revert and the handover after Save As onto a file open in another document give up the changes the document had when they started. If the user typed while the file was being read or written (seconds on a slow connection), the document is left as it is, still unsaved.
+- Revert, Git's Discard Changes, and the handover after Save As onto a file open in another document give up the changes the document had when they started. If the user typed while the file was being read or written (seconds on a slow connection), the document is left as it is, still unsaved.
 - A save whose answer was lost with the connection (`host.ErrUnanswered`) leaves the document dirty and "unsure": the next read of the file tells by its hash whether the write landed, and adopts it as saved if nothing was edited since. A save that was never sent (`host.ErrOffline`) is simply a failed save.
 
 ## Hot Exit

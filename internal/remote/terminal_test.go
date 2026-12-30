@@ -167,12 +167,11 @@ func TestTerminalKeepsItsScrollback(t *testing.T) {
 	}
 }
 
-// job runs a command in the terminal's shell that tells its process and
-// then sleeps, and returns the process: before, what has the shell and
-// what it starts ignore their terminal's hanging up.
-func (s *shown) job(t *testing.T, before string) int {
+// job types line to the terminal's shell, where JOB is a command that
+// tells its process and then sleeps, and returns the process.
+func (s *shown) job(t *testing.T, line string) int {
 	t.Helper()
-	s.typeLine(before + "sh -c 'echo pid-$$-; exec sleep 1000'")
+	s.typeLine(strings.ReplaceAll(line, "JOB", `sh -c "echo pid-\$\$-; exec sleep 1000"`))
 	var m []string
 	deadline := time.Now().Add(10 * time.Second)
 	for m == nil {
@@ -220,7 +219,7 @@ func TestClosingATerminalEndsItsProgram(t *testing.T) {
 	if c.busy() {
 		t.Error("a client whose terminal's shell waits for a command is busy")
 	}
-	pid := s.job(t, "")
+	pid := s.job(t, "JOB")
 	if !c.busy() {
 		t.Error("a client whose terminal runs a command is not busy")
 	}
@@ -243,14 +242,19 @@ func TestClosingATerminalEndsItsProgram(t *testing.T) {
 
 // A server closes once the programs of its terminals have ended, those
 // that ignore the hangup killed: the rest of a pipeline too, whose first
-// command, which its process group is numbered by, has ended.
+// command, which its process group is numbered by, has ended, and what a
+// shell without job control ran in its own group and left behind.
 func TestServerCloseEndsProgramsThatIgnoreTheHangup(t *testing.T) {
-	for _, before := range []string{"trap '' HUP; ", "trap '' HUP; true | "} {
-		t.Run(before, func(t *testing.T) {
+	for _, line := range []string{
+		"trap '' HUP; JOB",
+		"trap '' HUP; true | JOB",
+		`set +m; sh -c 'trap "" HUP; exec JOB'`,
+	} {
+		t.Run(line, func(t *testing.T) {
 			srv, h := terminals(t)
 			attachTo(t, srv, h)
 			s := show(t, h, t.TempDir())
-			pid := s.job(t, before)
+			pid := s.job(t, line)
 			_, session := s.session(srv)
 
 			srv.Close()

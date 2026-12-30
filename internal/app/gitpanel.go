@@ -866,6 +866,14 @@ func (sess *Session) discard(es []git.Entry) {
 
 // discardNow discards what the user confirmed.
 func (sess *Session) discardNow(tracked, untracked []string) {
+	// The text of the files as the user confirmed: what is typed after
+	// was not theirs to discard.
+	was := map[string]uint64{}
+	for _, p := range slices.Concat(tracked, untracked) {
+		if doc := sess.docOf(p); doc != nil {
+			was[p] = doc.Buffer().Version()
+		}
+	}
 	sess.gitWrite("", func(ctx context.Context) error {
 		// Unsaved changes of the files discarded are discarded too, though
 		// the operation fails or is canceled midway: the watcher leaves a
@@ -873,7 +881,8 @@ func (sess *Session) discardNow(tracked, untracked []string) {
 		var done []string
 		defer sess.win.native.Update(func() {
 			for _, p := range done {
-				if doc := sess.docOf(p); doc != nil && doc.Dirty().Peek() {
+				v, known := was[p]
+				if doc := sess.docOf(p); doc != nil && doc.Dirty().Peek() && known && doc.Buffer().Version() == v {
 					doc.Revert(nil)
 				}
 			}

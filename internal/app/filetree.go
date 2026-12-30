@@ -348,7 +348,8 @@ func (sess *Session) fileTreeView() {
 	sess.watchTimeline()
 	treePane := func() {
 		ui.Show(sess.removed, sess.removedNote, func() {
-			ui.Show(func() bool { return sess.tree.unread.Get() != "" }, sess.unreadNote, sess.fileTreeList)
+			// A name being typed is typed in the tree.
+			ui.Show(func() bool { return sess.tree.unread.Get() != "" && sess.tree.edit.Get() == nil }, sess.unreadNote, sess.fileTreeList)
 		})
 	}
 	ui.Column().Style(grow, s.Width(s.Fill)).Children(func() {

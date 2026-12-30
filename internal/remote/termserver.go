@@ -543,10 +543,12 @@ func (t *termSession) dir() string {
 
 // close ends the terminal and its programs: closing the terminal hangs
 // it up, which the shell and the command it runs are told (SIGHUP), and
-// those that go on all the same are killed after termKill. What a shell
-// took off the terminal goes on, as it would after any terminal: the
-// jobs it runs in the background, unless it ends them itself, and those
-// started with nohup.
+// what goes on all the same of the shell's process group and of the
+// command's is killed after termKill. What a shell took off the
+// terminal goes on, as it would after any terminal: the jobs it runs in
+// the background, unless it ends them itself, and those started with
+// nohup. A shell without job control has them in its own group, where
+// they end with it.
 //
 // It is called once, by whoever took the terminal from its client's,
 // having counted it in t.ending as it did.
@@ -556,9 +558,9 @@ func (t *termSession) close() {
 	t.mu.Unlock()
 	close(t.done)
 	shell := t.cmd.Process.Pid
-	job := foreground(t.pty)
-	if job == shell {
-		job = 0
+	groups := []int{shell}
+	if job := foreground(t.pty); job != 0 && job != shell {
+		groups = append(groups, job)
 	}
 	t.mirror.Close()
 	t.term.Close()
@@ -569,20 +571,14 @@ func (t *termSession) close() {
 		case <-t.reaped:
 		case <-time.After(termKill):
 		}
-		// The command has as long as the shell had, though the shell
-		// left at once.
-		for job != 0 && groupLives(job) && time.Now().Before(end) {
-			time.Sleep(termKill / 60)
+		// What the shell ran has as long as the shell had, though the
+		// shell left at once.
+		for _, group := range groups {
+			for groupLives(group) && time.Now().Before(end) {
+				time.Sleep(termKill / 60)
+			}
+			killGroup(group, shell)
 		}
-		if job != 0 {
-			killGroup(job, shell)
-		}
-		select {
-		case <-t.reaped:
-			return // its number may be another's by now
-		default:
-		}
-		killGroup(shell, shell)
 		<-t.reaped
 	}()
 }

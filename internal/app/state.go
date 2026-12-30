@@ -595,26 +595,13 @@ func (w *Window) confirmClose(e *mygo.CloseEvent) {
 // finish, runs nothing. A document edited while the user chooses, or
 // after, is asked about in turn.
 func (w *Window) confirmUnsaved(unsaved func() []*document.Document, then func()) {
-	// The text the user's choice left of each document asked about: a
-	// Don't Save whose revert failed isn't asked about again.
-	decided := map[*document.Document]uint64{}
-	var asked []*document.Document
 	var ask func()
 	ask = func() {
-		for _, d := range asked {
-			decided[d] = d.Buffer().Version()
-		}
-		var dirty []*document.Document
-		for _, d := range unsaved() {
-			if v, ok := decided[d]; !ok || d.Buffer().Version() != v {
-				dirty = append(dirty, d)
-			}
-		}
+		dirty := unsaved()
 		if len(dirty) == 0 {
 			then()
 			return
 		}
-		asked = dirty
 		w.askUnsaved(dirty, ask)
 	}
 	ask()

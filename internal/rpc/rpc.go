@@ -393,10 +393,11 @@ func (c *Client) Pipe(ctx context.Context, method string, args []any, feed, emit
 	}
 	st, err := c.sess.OpenStream()
 	if err != nil {
-		if c.sess.IsClosed() {
-			return fmt.Errorf("%w: %w", ErrClosed, err)
-		}
-		return fmt.Errorf("rpc: %s: %w", method, err)
+		// A connection that opens no stream, as one that takes nothing
+		// more, is of no use to any call: it closes, and the call was
+		// not made.
+		c.Close()
+		return fmt.Errorf("%w: %w", ErrClosed, err)
 	}
 	l := &link{st: st}
 	// fail is the error of a call that got no answer: the connection's

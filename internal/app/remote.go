@@ -51,8 +51,9 @@ type link struct {
 	target remote.Target
 	host   *remote.Host
 	stop   context.CancelFunc
-	ended  chan struct{} // closed once it has let go of the machine
-	retry  chan struct{} // the user asks to try now
+	gone   <-chan struct{} // closed as the app is done with the machine
+	ended  chan struct{}   // closed once it has let go of the machine
+	retry  chan struct{}   // the user asks to try now
 
 	mu      sync.Mutex
 	state   connState
@@ -91,6 +92,9 @@ func (l *link) run(ctx context.Context, before <-chan struct{}) {
 	defer close(l.ended)
 	if before != nil {
 		<-before
+	}
+	if ctx.Err() != nil {
+		return
 	}
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -227,7 +231,12 @@ func (l *link) ask(q remote.Question) (string, bool) {
 		}
 		w.askSSH(q, func(text string, ok bool) { got <- answer{text, ok} })
 	})
-	a := <-got
+	// Nobody answers once the app is done with the machine, or quits.
+	var a answer
+	select {
+	case a = <-got:
+	case <-l.gone:
+	}
 	l.mu.Lock()
 	l.declined, l.answered = !a.ok, a.ok
 	l.mu.Unlock()
@@ -338,7 +347,7 @@ func (a *App) remoteMachine(t remote.Target) *machine {
 	m := newMachine(a, h, filepath.Join(dir, "Backups"), filepath.Join(dir, "History"))
 	m.id = id
 	ctx, stop := context.WithCancel(context.Background())
-	m.link = &link{m: m, target: t, host: h, stop: stop, ended: make(chan struct{}), retry: make(chan struct{}, 1),
+	m.link = &link{m: m, target: t, host: h, stop: stop, gone: ctx.Done(), ended: make(chan struct{}), retry: make(chan struct{}, 1),
 		state: connState{phase: connConnecting}, changed: make(chan struct{})}
 	m.conn.Set(m.link.state)
 	a.remotes[id] = m
@@ -378,7 +387,15 @@ func (a *App) byeAll() {
 	for _, ended := range a.leaving {
 		all.Go(func() { <-ended })
 	}
-	all.Wait()
+	told := make(chan struct{})
+	go func() {
+		all.Wait()
+		close(told)
+	}()
+	select {
+	case <-told:
+	case <-time.After(3 * time.Second):
+	}
 }
 
 // openRemote opens path on the machine t names, in a window of its own
