@@ -25,6 +25,7 @@ Implementation: `internal/document`, `internal/localhistory`, `internal/local` (
 - Before writing, compare the current disk **content hash** against the baseline (stronger than VS Code's mtime+size check, which silently overwrites same-size external edits).
 - Write atomically via temp file + `fsync` + mode copy + `rename` in the same directory (following symlinks to their target), falling back to in-place write when multiple hard links exist or ownership cannot be preserved. Unlike VS Code's default truncate-in-place, failures preserve the original file and concurrent readers never see half-written contents.
 - Own writes are identified on watcher events by matching the updated baseline hash, never by suppressing events for a time window.
+- Save As replaces an existing file only after the user agreed. The system save panel asks that itself; for a file on another machine the write is checked against "no file there" and the app asks on the conflict the write reports, because a directory listing can be stale or name the file in another case.
 - A save whose answer was lost with the connection (`host.ErrUnanswered`) leaves the document dirty and "unsure": the next read of the file tells by its hash whether the write landed, and adopts it as saved if nothing was edited since. A save that was never sent (`host.ErrOffline`) is simply a failed save.
 
 ## Hot Exit

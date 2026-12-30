@@ -185,10 +185,12 @@ func (d *Document) wrote(nb baseline, snap editor.Snapshot) {
 	d.Touch()
 }
 
-// SaveAs writes the document to the file at path, replacing it if it
-// exists (the save panel asked), and gives done the document now holding
-// that file, retained for the caller, who releases d as its tab moves to
-// it. SaveAs never creates a directory.
+// SaveAs writes the document to the file at path, and gives done the
+// document now holding that file, retained for the caller, who releases
+// d as its tab moves to it. A file there already is replaced only when
+// replace says the user agreed to that, as a save panel asks; otherwise
+// the write fails with a *host.ConflictError and changes nothing, for
+// the caller to ask. SaveAs never creates a directory.
 //
 // If the file isn't open, that is d itself, moved to the new path with
 // its buffer and history, untitled no more, nor removed; the tabs of its
@@ -196,7 +198,7 @@ func (d *Document) wrote(nb baseline, snap editor.Snapshot) {
 // checks the file as after any external change, and d gives up its
 // changes, which the file now holds, as VS Code reverts a file saved
 // under another name.
-func (d *Document) SaveAs(path string, done func(*Document, error)) {
+func (d *Document) SaveAs(path string, replace bool, done func(*Document, error)) {
 	if d.closed || d.format.Peek().ReadOnly != "" {
 		err := ErrReadOnly
 		if d.closed {
@@ -215,7 +217,8 @@ func (d *Document) SaveAs(path string, done func(*Document, error)) {
 		enc, maxBefore := d.format.Peek().Encoding, d.r.maxBefore
 		go func() {
 			data := Encode(snap, enc)
-			w, err := d.r.files.WriteFile(context.Background(), host.Write{Path: path, Data: data, MaxBefore: maxBefore})
+			// Checked against a file that isn't there.
+			w, err := d.r.files.WriteFile(context.Background(), host.Write{Path: path, Data: data, Check: !replace, MaxBefore: maxBefore})
 			now := time.Now().UTC()
 			d.r.post(func() {
 				var to *Document

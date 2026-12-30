@@ -566,13 +566,49 @@ func (e *env) saveAs(d *Document, path string) *Document {
 	var to *Document
 	var err error
 	finished := false
-	d.SaveAs(path, func(doc *Document, e error) { to, err, finished = doc, e, true })
+	d.SaveAs(path, true, func(doc *Document, e error) { to, err, finished = doc, e, true })
 	e.until(func() bool { return finished })
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	to.Release() // the caller's reference to d moves to it
 	return to
+}
+
+// Without the user's word for it, Save As replaces no file: not one the
+// path names in another case either, where the volume takes that for the
+// same name.
+func TestSaveAsReplacesOnlyWhenAgreed(t *testing.T) {
+	e := newEnv(t)
+	taken := e.file("Report.md", "theirs\n")
+	d := e.r.NewUntitled()
+	typeIn(d, "mine\n")
+	saveAs := func(path string, replace bool) error {
+		var err error
+		finished := false
+		d.SaveAs(path, replace, func(to *Document, e error) {
+			if err, finished = e, true; e == nil {
+				to.Release()
+			}
+		})
+		e.until(func() bool { return finished })
+		return err
+	}
+	paths := []string{taken}
+	if caseInsensitive(t, e.dir) {
+		paths = append(paths, filepath.Join(e.dir, "report.md"))
+	}
+	for _, p := range paths {
+		if err := saveAs(p, false); !isConflict(err) {
+			t.Errorf("save as %s, not agreed to replace: %v", filepath.Base(p), err)
+		}
+		if disk(t, taken) != "theirs\n" || !d.Dirty().Peek() || d.Path().Peek() != "" {
+			t.Fatalf("the file holds %q, and the document is dirty %v at %q", disk(t, taken), d.Dirty().Peek(), d.Path().Peek())
+		}
+	}
+	if err := saveAs(taken, true); err != nil || disk(t, taken) != "mine\n" {
+		t.Errorf("agreed to replace: %v, the file holds %q", err, disk(t, taken))
+	}
 }
 
 func TestSaveAsUntitled(t *testing.T) {
@@ -833,7 +869,7 @@ func TestSaveAsWhileReleased(t *testing.T) {
 	typeIn(u, "text\n")
 	p := filepath.Join(e.dir, "u.txt")
 	var to *Document
-	u.SaveAs(p, func(d *Document, err error) {
+	u.SaveAs(p, false, func(d *Document, err error) {
 		if err != nil {
 			t.Error(err)
 		}
@@ -853,7 +889,7 @@ func TestSaveAsWhileReleased(t *testing.T) {
 	c := e.open(e.file("c.txt", "c\n"))
 	q := filepath.Join(e.dir, "q.txt")
 	to = nil
-	c.SaveAs(q, func(d *Document, err error) { to = d })
+	c.SaveAs(q, false, func(d *Document, err error) { to = d })
 	c.Release()
 	e.until(func() bool { return to != nil })
 	if got := e.open(q); got != to || to.closed {
@@ -895,6 +931,33 @@ func TestRevertDeletedThenBack(t *testing.T) {
 		t.Fatalf("revert of a deleted file: dirty %v, text %q", d.Dirty().Peek(), written(d.Buffer()))
 	}
 	put(t, p, "one\n") // back as it was, as after switching branches back
+	e.check(d)
+	if written(d.Buffer()) != "one\n" {
+		t.Errorf("shows %q, which the file doesn't hold", written(d.Buffer()))
+	}
+}
+
+// Reverting drops the changes when the file can't be read too, as on a
+// machine that is not connected: the text follows the file once it can.
+func TestRevertWithoutTheFile(t *testing.T) {
+	e := newEnv(t)
+	p := e.file("a.txt", "one\n")
+	d := e.open(p)
+	typeIn(d, "mine\n")
+	// A directory in the file's place reads as no file.
+	if err := errors.Join(os.Remove(p), os.Mkdir(p, 0o777)); err != nil {
+		t.Fatal(err)
+	}
+	var failed, reverted bool
+	d.Revert(func(err error) { failed, reverted = err != nil, true })
+	e.until(func() bool { return reverted })
+	if !failed || d.Dirty().Peek() {
+		t.Fatalf("revert without the file: failed %v, dirty %v", failed, d.Dirty().Peek())
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	put(t, p, "one\n")
 	e.check(d)
 	if written(d.Buffer()) != "one\n" {
 		t.Errorf("shows %q, which the file doesn't hold", written(d.Buffer()))
@@ -1208,7 +1271,7 @@ func TestOnSaveAndOnMoveHooks(t *testing.T) {
 	// SaveAs to a brand-new path emits HasBefore=false.
 	p2 := filepath.Join(e.dir, "b.txt")
 	done = false
-	d.SaveAs(p2, func(to *Document, err error) {
+	d.SaveAs(p2, false, func(to *Document, err error) {
 		if err != nil {
 			t.Error(err)
 		}

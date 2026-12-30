@@ -66,8 +66,11 @@ type quickInput struct {
 	w     *Window
 	modes []*quickMode
 
-	open  *ui.Signal[bool]
+	open *ui.Signal[bool]
+	// text is what the field holds, and texts the signal that is: one
+	// that held a secret is replaced, and its field with it (forget).
 	text  *ui.Signal[string]
+	texts *ui.Signal[*ui.Signal[string]]
 	items *ui.Signal[[]quickItem]
 	sel   *ui.Signal[int]
 	query int // generation of the latest query, to drop stale results
@@ -84,13 +87,28 @@ type quickInput struct {
 }
 
 func newQuickInput(w *Window) *quickInput {
+	text := ui.NewSignal("")
 	return &quickInput{
 		w:     w,
 		open:  ui.NewSignal(false),
-		text:  ui.NewSignal(""),
+		text:  text,
+		texts: ui.NewSignal(text),
 		items: ui.NewSignalFunc([]quickItem(nil), nil),
 		sel:   ui.NewSignal(0),
 		fixed: ui.NewSignal[*quickMode](nil),
+	}
+}
+
+// forget lets go of a secret typed, as the mode that asked for it is
+// left: the input has a new text, which a new field is made for once
+// texts is set to it, with what the text is then. A text field keeps the
+// edits made in it to undo, whatever its text is set to since, and a
+// field that stays, as the next mode opens in the same moment, would
+// show that mode's Undo what was typed.
+func (q *quickInput) forget() {
+	if q.mode != nil && q.mode.secret {
+		q.text = ui.NewSignal("")
+		q.field = ui.Element{}
 	}
 }
 
@@ -99,9 +117,11 @@ func (q *quickInput) show(text string) {
 	if !q.open.Peek() {
 		q.back = q.w.focusBack()
 	}
+	q.forget()
 	q.fixed.Set(nil)
 	q.open.Set(true)
 	q.setText(text)
+	q.texts.Set(q.text)
 }
 
 // setText puts text in the field, with the caret after it, and lists its
@@ -148,15 +168,14 @@ func (q *quickInput) close(accepted bool) {
 	if q.mode != nil && q.mode.leave != nil {
 		q.mode.leave(accepted)
 	}
-	if q.mode != nil && q.mode.secret {
-		q.text.Set("")
-	}
+	q.forget()
 	q.open.Set(false)
 	q.query++
 	q.acceptLater = false
 	q.items.Set(nil)
 	q.mode = nil
 	q.fixed.Set(nil)
+	q.texts.Set(q.text)
 	// What the input accepts may move the keyboard on, as to a file it
 	// opens.
 	q.back()
@@ -296,7 +315,7 @@ func (q *quickInput) view() {
 	c := ui.Current()
 	mode := func() *quickMode {
 		q.fixed.Get()
-		m, _ := q.modeOf(q.text.Get())
+		m, _ := q.modeOf(q.texts.Get().Get())
 		return m
 	}
 	ui.Show(q.open, func() {
@@ -309,61 +328,65 @@ func (q *quickInput) view() {
 				OnPressOutside(func() { q.close(false) }).
 				OverlayShortcut(0, ui.KeyEscape, func() { q.close(false) }).
 				Children(func() {
-					ui.Row().Style(quickInputRow).Children(func() {
-						ui.Dynamic(func() {
-							if m := mode(); m != nil && m.icon != nil {
-								ui.Icon(m.icon).Style(iconSize, muted)
-							}
-						})
-						in := ui.TextInputBase(q.text).Placeholder(func() string {
-							if m := mode(); m != nil {
-								return m.placeholder
-							}
-							return ""
-						}).Password(func() bool { m := mode(); return m != nil && m.secret })
-						q.input = in
-						in.Style(quickField).Label("Quick Input").Ref(&q.field)
-						// Assistive technology sees a combo box whose rows are a
-						// list box below it, as ARIA's combobox pattern and
-						// MyGo's ComboboxBase: the keys stay in the field, and the
-						// row they choose is read as its active descendant.
-						in.AutoComplete(ui.AutoCompleteList)
-						in.Role(ui.RoleComboBox).Expanded(func() bool { return len(q.items.Get()) > 0 })
-						in.OnChange(func() { q.update(q.text.Peek()) })
-						in.OnSubmit(func() { q.accept(false) })
-						in.OnKey(func(ev ui.KeyEvent) bool {
-							if ev.Key == ui.KeyEnter && ev.Mods == ui.Cmd {
-								q.accept(true)
-								return true
-							}
-							switch ev.Key {
-							case ui.KeyDown:
-								q.move(1)
-							case ui.KeyUp:
-								q.move(-1)
-							case ui.KeyPageDown:
-								q.move(10)
-							case ui.KeyPageUp:
-								q.move(-10)
-							case ui.KeyTab:
-								items, i := q.items.Peek(), q.sel.Peek()
-								if ev.Mods != 0 || q.shown != q.query || i >= len(items) || items[i].complete == "" {
+					// The field and the rows it controls, made anew for a
+					// text that is another (forget).
+					ui.DynamicOn(q.texts.Get, func(text *ui.Signal[string]) {
+						ui.Row().Style(quickInputRow).Children(func() {
+							ui.Dynamic(func() {
+								if m := mode(); m != nil && m.icon != nil {
+									ui.Icon(m.icon).Style(iconSize, muted)
+								}
+							})
+							in := ui.TextInputBase(text).Placeholder(func() string {
+								if m := mode(); m != nil {
+									return m.placeholder
+								}
+								return ""
+							}).Password(func() bool { m := mode(); return m != nil && m.secret })
+							q.input = in
+							in.Style(quickField).Label("Quick Input").Ref(&q.field)
+							// Assistive technology sees a combo box whose rows are a
+							// list box below it, as ARIA's combobox pattern and
+							// MyGo's ComboboxBase: the keys stay in the field, and the
+							// row they choose is read as its active descendant.
+							in.AutoComplete(ui.AutoCompleteList)
+							in.Role(ui.RoleComboBox).Expanded(func() bool { return len(q.items.Get()) > 0 })
+							in.OnChange(func() { q.update(q.text.Peek()) })
+							in.OnSubmit(func() { q.accept(false) })
+							in.OnKey(func(ev ui.KeyEvent) bool {
+								if ev.Key == ui.KeyEnter && ev.Mods == ui.Cmd {
+									q.accept(true)
+									return true
+								}
+								switch ev.Key {
+								case ui.KeyDown:
+									q.move(1)
+								case ui.KeyUp:
+									q.move(-1)
+								case ui.KeyPageDown:
+									q.move(10)
+								case ui.KeyPageUp:
+									q.move(-10)
+								case ui.KeyTab:
+									items, i := q.items.Peek(), q.sel.Peek()
+									if ev.Mods != 0 || q.shown != q.query || i >= len(items) || items[i].complete == "" {
+										return q.w.onKey(ev)
+									}
+									q.complete(items[i])
+								default:
+									// The input is a layer outside the window's root, whose
+									// dispatcher never sees its keys: it gets them here,
+									// before the field, which would take ⌃N as a caret move.
+									// Keys bound to editing commands go on to the field.
 									return q.w.onKey(ev)
 								}
-								q.complete(items[i])
-							default:
-								// The input is a layer outside the window's root, whose
-								// dispatcher never sees its keys: it gets them here,
-								// before the field, which would take ⌃N as a caret move.
-								// Keys bound to editing commands go on to the field.
-								return q.w.onKey(ev)
-							}
-							return true
+								return true
+							})
+							in.Focus()
+							q.selectText()
 						})
-						in.Focus()
-						q.selectText()
+						q.list()
 					})
-					q.list()
 				})
 		})
 	})

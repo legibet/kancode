@@ -332,37 +332,78 @@ func (w *Window) saveAs(doc *document.Document, then func()) {
 		dir = m.paths.Dir(p)
 	}
 	name := ui.Untrack(func() string { return docTitle(doc) })
-	w.chooseSavePath(dir, name, func(path string) {
-		doc.SaveAs(path, func(to *document.Document, err error) {
-			if err != nil {
-				w.saveError(m.paths.Base(path), err)
-				return
-			}
-			// The document moved to the file, or the file was open as
-			// another, whose tabs take the place of doc's.
-			if to != doc {
-				w.app.moveTabs(doc, to)
-			}
-			w.app.wrote(to)
-			to.Release()
-			if then != nil {
-				then()
-			}
-		})
+	w.saveAsFrom(doc, dir, name, then)
+}
+
+// saveAsFrom asks where to save doc, starting at name in dir, and saves
+// it there.
+func (w *Window) saveAsFrom(doc *document.Document, dir, name string, then func()) {
+	w.chooseSavePath(dir, name, func(path string, replace bool) { w.saveAsPath(doc, path, replace, then) })
+}
+
+// saveAsPath saves doc as the file at path. A file there already is
+// replaced when replace says the user agreed to it; otherwise they are
+// asked, of the file the write itself found: what was listed as they
+// chose the path may be behind, or name the file in another case.
+func (w *Window) saveAsPath(doc *document.Document, path string, replace bool, then func()) {
+	m := w.machine
+	doc.SaveAs(path, replace, func(to *document.Document, err error) {
+		if _, taken := errors.AsType[*host.ConflictError](err); taken && !replace {
+			w.askReplace(path, func(replace bool) {
+				if replace {
+					w.saveAsPath(doc, path, true, then)
+				} else {
+					w.saveAsFrom(doc, m.paths.Dir(path), m.paths.Base(path), then)
+				}
+			})
+			return
+		}
+		if err != nil {
+			w.saveError(m.paths.Base(path), err)
+			return
+		}
+		// The document moved to the file, or the file was open as
+		// another, whose tabs take the place of doc's.
+		if to != doc {
+			w.app.moveTabs(doc, to)
+		}
+		w.app.wrote(to)
+		to.Release()
+		if then != nil {
+			then()
+		}
 	})
 }
 
+// askReplace asks whether to replace the file at path, which the system's
+// save panel asks of this computer's files itself.
+func (w *Window) askReplace(path string, answer func(replace bool)) {
+	m := w.machine
+	go func() {
+		res, err := mygo.Dialog.Message(mygo.MessageOptions{
+			Parent: w.native, Type: mygo.MessageWarning,
+			Message: fmt.Sprintf("“%s” already exists. Do you want to replace it?", m.paths.Base(path)),
+			Detail:  "Replacing it overwrites what the file on " + m.title() + " holds.",
+			Buttons: []string{"Replace", "Cancel"}, CancelButton: 1, DestructiveButtons: []int{0},
+		})
+		if err == nil {
+			w.native.Update(func() { answer(res.Button == 0) })
+		}
+	}()
+}
+
 // chooseSavePath asks where on the window's machine to save a file,
-// starting at name in dir, and runs chosen with the path; canceling runs
-// nothing. The system's panel only reaches this computer's files: on
-// another machine the quick input asks.
-func (w *Window) chooseSavePath(dir, name string, chosen func(path string)) {
+// starting at name in dir, and runs chosen with the path, and whether
+// the user agreed to replace a file there; canceling runs nothing. The
+// system's panel, which asks that, only reaches this computer's files:
+// on another machine the quick input asks for the path alone.
+func (w *Window) chooseSavePath(dir, name string, chosen func(path string, replace bool)) {
 	m := w.machine
 	if !m.local {
 		if sess := w.session.Peek(); sess.removed.Peek() && m.within(sess.root, dir) {
 			dir = "" // the worktree's directory is gone
 		}
-		w.pickSavePath(dir, name, chosen)
+		w.pickSavePath(dir, name, func(path string) { chosen(path, false) })
 		return
 	}
 	go func() {
@@ -379,7 +420,7 @@ func (w *Window) chooseSavePath(dir, name string, chosen func(path string)) {
 			return
 		}
 		if path != "" {
-			w.native.Update(func() { chosen(path) })
+			w.native.Update(func() { chosen(path, true) })
 		}
 	}()
 }

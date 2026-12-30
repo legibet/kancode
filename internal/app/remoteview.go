@@ -4,12 +4,12 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
 	"io/fs"
 	"maps"
 	"runtime"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo"
@@ -397,29 +397,7 @@ func (w *Window) pickSavePath(dir, name string, chosen func(path string)) {
 	w.quick.pick(w.pathMode(&pathPick{
 		placeholder: "Save the file on " + m.title(),
 		save:        true,
-		accept: func(path string, exists bool) {
-			if !exists {
-				chosen(path)
-				return
-			}
-			go func() {
-				res, err := mygo.Dialog.Message(mygo.MessageOptions{
-					Parent: w.native, Type: mygo.MessageWarning,
-					Message: fmt.Sprintf("“%s” already exists. Do you want to replace it?", m.paths.Base(path)),
-					Detail:  "Replacing it overwrites what the file on " + m.title() + " holds.",
-					Buttons: []string{"Replace", "Cancel"}, CancelButton: 1, DestructiveButtons: []int{0},
-				})
-				w.native.Update(func() {
-					switch {
-					case err != nil:
-					case res.Button == 0:
-						chosen(path)
-					default:
-						w.pickSavePath(m.paths.Dir(path), m.paths.Base(path), chosen)
-					}
-				})
-			}()
-		},
+		accept:      func(path string, _ bool) { chosen(path) },
 	}, dir, name))
 }
 
@@ -550,12 +528,14 @@ func (w *Window) connectionView() {
 	})
 }
 
-// errorText is err's text, "" for none.
+// errorText is err's text as a line of its own, "" for none.
 func errorText(err error) string {
 	if err == nil {
 		return ""
 	}
-	return err.Error()
+	text := err.Error()
+	r, n := utf8.DecodeRuneInString(text)
+	return string(unicode.ToUpper(r)) + text[n:]
 }
 
 // remoteItem names the machine of a remote project in the status bar, and
@@ -581,12 +561,16 @@ func (w *Window) remoteItem() {
 	ui.Row().Style(statusButton, s.NoShrink(true), s.When(func() bool { return state() != "" }, s.TextColor(s.Palette.Warning))).
 		Role(ui.RoleButton).Focusable().KeepFocus().Label(text).
 		Tooltip(func() string {
-			if state() == "" {
+			st := m.conn.Get()
+			switch st.phase {
+			case connOnline:
 				return "Connected to " + m.id
+			case connConnecting:
+				return "Connecting to " + m.id + "…"
 			}
 			why := ""
-			if err := m.conn.Get().err; err != nil && !errors.Is(err, host.ErrOffline) {
-				why = err.Error() + "\n"
+			if st.err != nil && !errors.Is(st.err, host.ErrOffline) {
+				why = errorText(st.err) + "\n"
 			}
 			return why + "Your changes are kept here until " + m.title() + " is back. Click to connect now."
 		}).

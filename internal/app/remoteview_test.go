@@ -3,6 +3,7 @@ package app
 import (
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -215,4 +216,41 @@ func TestAskSecret(t *testing.T) {
 		t.Error("the next attempt says the last answer was wrong")
 	}
 	q.close(false)
+}
+
+// A secret typed is gone with its question: the field that follows in
+// the same moment, as the command palette or a list opened over it, has
+// nothing of it to undo back.
+func TestSecretIsNotUndoneBack(t *testing.T) {
+	none := func(_ string, done func([]quickItem)) { done(nil) }
+	for name, next := range map[string]func(q *quickInput){
+		"the command palette": func(q *quickInput) { q.show(">") },
+		"a list":              func(q *quickInput) { q.pick(&quickMode{text: ">", items: none}) },
+	} {
+		w, tt := quickTester(t)
+		q := w.quick
+		q.modes = []*quickMode{{prefix: ">", items: none}}
+		answered := false
+		w.askSSH(remote.Question{Prompt: "me@box's password: "}, func(string, bool) { answered = true })
+		tt.Advance(20 * time.Millisecond)
+		tt.Type("hunter2")
+
+		next(q)
+		tt.Advance(20 * time.Millisecond)
+		if !answered {
+			t.Errorf("%s: the question left is not answered", name)
+		}
+		// As the Edit menu's Undo, for as long as it has something to undo.
+		for tt.Command("undo") {
+			tt.Advance(20 * time.Millisecond)
+			if f, _ := tt.AccessNamed("Quick Input"); strings.Contains(f.Value, "hunter") || strings.Contains(q.text.Peek(), "hunter") {
+				t.Fatalf("%s: undo brought the secret back: the field shows %q", name, f.Value)
+			}
+		}
+		q.setText(">")
+		tt.Type("x")
+		if got := q.text.Peek(); got != ">x" {
+			t.Errorf("%s: typed on, the field holds %q", name, got)
+		}
+	}
 }
