@@ -172,7 +172,7 @@ func (d *Dialer) Dial(ctx context.Context, t Target) (io.ReadWriteCloser, error)
 		// reach the host, or the host would not have the user.
 		if errors.Is(err, errEnded) {
 			if why := said.last(); why != "" {
-				return nil, errors.New(why)
+				return nil, SSHError(why)
 			}
 		}
 		return nil, err
@@ -183,6 +183,11 @@ func (d *Dialer) Dial(ctx context.Context, t Target) (io.ReadWriteCloser, error)
 // errEnded is the failure of a connection whose ssh left before the
 // server answered.
 var errEnded = errors.New("the connection to the host ended")
+
+// SSHError is why ssh left, in the words it said last.
+type SSHError string
+
+func (e SSHError) Error() string { return string(e) }
 
 // start follows the script up to the server's attach, installing the
 // server when the script asks for it.

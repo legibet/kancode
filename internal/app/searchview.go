@@ -279,7 +279,7 @@ func (st *searchState) run() {
 			st.running.Set(false)
 			st.limitHit.Set(limitHit)
 			if err != nil {
-				st.problem.Set(searchProblem{msg: "The search failed: " + err.Error()})
+				st.problem.Set(searchProblem{msg: "The search failed: " + sess.machine.why(err)})
 			}
 		})
 	}()

@@ -528,12 +528,16 @@ func (w *Window) connectionView() {
 	})
 }
 
-// errorText is err's text as a line of its own, "" for none.
+// errorText is err's text as a line of its own, "" for none. What ssh
+// said stays as it said it: it may start with the user's name.
 func errorText(err error) string {
 	if err == nil {
 		return ""
 	}
 	text := err.Error()
+	if _, ssh := errors.AsType[remote.SSHError](err); ssh {
+		return text
+	}
 	r, n := utf8.DecodeRuneInString(text)
 	return string(unicode.ToUpper(r)) + text[n:]
 }

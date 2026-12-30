@@ -275,6 +275,14 @@ func (m *machine) cameOnline() {
 	m.docs.CheckAll()
 }
 
+// why words err for the user: a machine out of reach is named.
+func (m *machine) why(err error) string {
+	if errors.Is(err, host.ErrOffline) {
+		return m.title() + " is not connected"
+	}
+	return err.Error()
+}
+
 // title names the machine in a window, as the user named it: the same
 // host under another user or port is another machine.
 func (m *machine) title() string {

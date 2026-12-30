@@ -109,7 +109,8 @@ func (sess *Session) startShell() *shell {
 	// to clear.
 	if l := sess.machine.link; l != nil {
 		sh.far = l.host.OpenTerminal(sess.root, opts.Cursor)
-		opts.Conn, opts.ResizeByConn = sh.far, true
+		// The app says how it ended, when not by its shell leaving.
+		opts.Conn, opts.ResizeByConn, opts.NoExitMessage = sh.far, true, true
 		opts.OnClear = func(terminal.Clear) bool {
 			sh.far.Clear()
 			return true

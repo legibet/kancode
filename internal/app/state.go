@@ -652,7 +652,7 @@ func (w *Window) askUnsaved(dirty []*document.Document, then func()) {
 			case 1:
 				n := len(dirty)
 				for _, d := range dirty {
-					d.Revert(func(error) {
+					d.Discard(func(error) {
 						if n--; n == 0 {
 							then()
 						}

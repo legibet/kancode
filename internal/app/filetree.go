@@ -43,6 +43,7 @@ type fileTree struct {
 	scrollTo *ui.Signal[string] // the row to scroll to once the tree has it, "" for none
 	el       ui.Element         // the tree's element, while shown
 
+	unread *ui.Signal[string]    // why the worktree's folder shows nothing, when it could not be read
 	edit   *ui.Signal[*treeEdit] // the name being typed, if one is
 	dropOn *ui.Signal[*fileNode] // the folder a row dragged would go in
 }
@@ -55,6 +56,7 @@ func newFileTree(sess *Session) *fileTree {
 		open:     ui.NewSet[string](),
 		selected: ui.NewSignal(""),
 		scrollTo: ui.NewSignal(""),
+		unread:   ui.NewSignal(""),
 		edit:     ui.NewSignal[*treeEdit](nil),
 		dropOn:   ui.NewSignal[*fileNode](nil),
 	}
@@ -133,6 +135,13 @@ func (t *fileTree) listed(n *fileNode, entries []host.DirEntry, err error) {
 	}
 	n.loaded = true
 	n.kids.Set(kids)
+	if n == t.root {
+		why := ""
+		if err != nil && !gone && len(kids) == 0 {
+			why = t.sess.machine.why(err)
+		}
+		t.unread.Set(why)
+	}
 	if n.again {
 		n.again = false
 		t.load(n)
@@ -338,7 +347,9 @@ func (sess *Session) fileTreeView() {
 	// Keep the Timeline following the active file while Explorer is shown.
 	sess.watchTimeline()
 	treePane := func() {
-		ui.Show(sess.removed, sess.removedNote, sess.fileTreeList)
+		ui.Show(sess.removed, sess.removedNote, func() {
+			ui.Show(func() bool { return sess.tree.unread.Get() != "" }, sess.unreadNote, sess.fileTreeList)
+		})
 	}
 	ui.Column().Style(grow, s.Width(s.Fill)).Children(func() {
 		ui.Show(w.timelineOpen.Get, func() {

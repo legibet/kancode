@@ -334,6 +334,16 @@ func worktreeDesc(wt git.Worktree) string {
 // removedNote fills a view of a session whose worktree is gone, with a
 // button to go on in another of the repository's: the main one unless it
 // is bare.
+// unreadNote says why the Explorer lists nothing, when the worktree's
+// folder could not be read: on a machine not connected since the window
+// opened, mostly.
+func (sess *Session) unreadNote() {
+	ui.Column().Style(grow, s.Width(s.Fill), s.Align(s.Center), s.Padding(48, 24), s.Gap(4)).Children(func() {
+		ui.Text("Can't list the folder").Style(label, strong, muted)
+		ui.Text(sess.tree.unread).Style(small, muted, s.TextAlign(s.Center))
+	})
+}
+
 func (sess *Session) removedNote() {
 	w := sess.win
 	ui.Column().Style(grow, s.Width(s.Fill), s.Align(s.Center), s.Padding(48, 24), s.Gap(4)).Children(func() {

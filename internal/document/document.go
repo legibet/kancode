@@ -684,12 +684,20 @@ func decodeDisk(f host.File) diskFile {
 
 // Revert drops the document's unsaved changes: it reads the file again,
 // or, if it is deleted, keeps the text as it is without the changes
-// counting as unsaved. An untitled document empties. The changes go as
-// well when the file can't be read, as on a machine that is not
-// connected, which done is told: the text then follows the file once it
-// can be read. They are the changes it has as Revert is called: edited
-// before the file was read, the document stays as it is (ErrEdited).
-func (d *Document) Revert(done func(error)) {
+// counting as unsaved. An untitled document empties. They are the
+// changes it has as Revert is called: edited before the file was read,
+// the document stays as it is (ErrEdited), as it does when the file
+// can't be read.
+func (d *Document) Revert(done func(error)) { d.revert(false, done) }
+
+// Discard drops the document's unsaved changes as Revert does, and when
+// the file can't be read too, as on a machine that is not connected,
+// which done is told: the text then follows the file once it can be
+// read. It is for a document closed without saving, whose backup would
+// bring the changes back.
+func (d *Document) Discard(done func(error)) { d.revert(true, done) }
+
+func (d *Document) revert(unread bool, done func(error)) {
 	if done == nil {
 		done = func(error) {}
 	}
@@ -710,7 +718,7 @@ func (d *Document) Revert(done func(error)) {
 					next()
 					return
 				}
-				if f.err != nil && !d.closed {
+				if f.err != nil && unread && !d.closed {
 					// Whatever the file holds is news to the document.
 					d.unsure = nil
 					d.base = baseline{}

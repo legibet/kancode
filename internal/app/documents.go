@@ -427,7 +427,7 @@ func (w *Window) chooseSavePath(dir, name string, chosen func(path string, repla
 
 // showError tells the user an operation failed.
 func (w *Window) showError(title string, err error) {
-	msg := err.Error()
+	msg := w.machine.why(err)
 	go func() {
 		_, _ = mygo.Dialog.Message(mygo.MessageOptions{Parent: w.native, Type: mygo.MessageError, Message: title, Detail: msg})
 	}()
@@ -481,7 +481,12 @@ func init() {
 		&command{id: "workbench.action.files.revert", category: "File", title: "Revert File",
 			run: func(w *Window) {
 				if doc := w.activeDoc(); doc != nil {
-					doc.Revert(func(error) {})
+					name := docTitle(doc)
+					doc.Revert(func(err error) {
+						if err != nil && !errors.Is(err, document.ErrEdited) {
+							w.showError("Can't revert “"+name+"”", err)
+						}
+					})
 				}
 			}},
 	)

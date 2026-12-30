@@ -937,9 +937,10 @@ func TestRevertDeletedThenBack(t *testing.T) {
 	}
 }
 
-// Reverting drops the changes when the file can't be read too, as on a
-// machine that is not connected: the text follows the file once it can.
-func TestRevertWithoutTheFile(t *testing.T) {
+// Reverting keeps the changes when the file can't be read, as on a
+// machine that is not connected. Discarding drops them: the text follows
+// the file once it can be read.
+func TestDiscardWithoutTheFile(t *testing.T) {
 	e := newEnv(t)
 	p := e.file("a.txt", "one\n")
 	d := e.open(p)
@@ -948,11 +949,11 @@ func TestRevertWithoutTheFile(t *testing.T) {
 	if err := errors.Join(os.Remove(p), os.Mkdir(p, 0o777)); err != nil {
 		t.Fatal(err)
 	}
-	var failed, reverted bool
-	d.Revert(func(err error) { failed, reverted = err != nil, true })
-	e.until(func() bool { return reverted })
-	if !failed || d.Dirty().Peek() {
-		t.Fatalf("revert without the file: failed %v, dirty %v", failed, d.Dirty().Peek())
+	if err := e.save(d, (*Document).Revert); err == nil || !d.Dirty().Peek() {
+		t.Fatalf("revert without the file: %v, dirty %v", err, d.Dirty().Peek())
+	}
+	if err := e.save(d, (*Document).Discard); err == nil || d.Dirty().Peek() {
+		t.Fatalf("discard without the file: %v, dirty %v", err, d.Dirty().Peek())
 	}
 	if err := os.Remove(p); err != nil {
 		t.Fatal(err)
