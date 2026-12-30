@@ -1237,6 +1237,9 @@ func (w *Window) openConflict(doc *document.Document) {
 func (sess *Session) conflictActions(t *Tab) {
 	d := t.diff
 	done := func(err error) {
+		if errors.Is(err, document.ErrEdited) {
+			return // the comparison stays, with the text as it is now
+		}
 		if err != nil {
 			sess.win.saveError(sess.machine.paths.Base(d.spec.path), err)
 			return

@@ -32,7 +32,8 @@ type Server struct {
 	clients map[string]*client
 	conns   int // connections under way, greeted or not
 	files   keyed
-	ending  *endings // the terminals closed whose programs still run
+	closed  bool
+	ending  *endings // what is being let go of
 }
 
 // client is what the server keeps for a client, between its connections
@@ -56,7 +57,7 @@ type client struct {
 	closed    map[uint64]bool // the worktrees the client closed
 	// terminals are the client's terminals by the numbers it gave them,
 	// and closedTerminals the numbers of those it closed. ending is the
-	// server's count of the terminals closed whose programs still run.
+	// server's count of what it is letting go of.
 	terminals       map[uint64]*termSession
 	closedTerminals map[uint64]bool
 	ending          *endings
@@ -110,10 +111,15 @@ func (s *Server) Serve(ctx context.Context, conn io.ReadWriteCloser) error {
 	// client goes: that one is over, as after a crash, and this one
 	// knows nothing of it.
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return errors.New("the server is leaving")
+	}
 	c := s.clients[h.Client]
 	var left *client
 	if c != nil && c.session != h.Session {
 		left, c = c, nil
+		s.ending.add(1)
 	}
 	if c == nil {
 		c = &client{
@@ -176,6 +182,7 @@ func (s *Server) expire(name string, c *client, conn uint64) {
 		return
 	}
 	delete(s.clients, name)
+	s.ending.add(1)
 	s.mu.Unlock()
 	c.close()
 	s.checkEmpty()
@@ -191,11 +198,14 @@ func (s *Server) checkEmpty() {
 	}
 }
 
-// close lets go of what is kept for the client, for good.
+// close lets go of what is kept for the client, for good. Whoever took
+// the client from the server's counted it in ending as it did.
 func (c *client) close() {
+	defer c.ending.done()
 	c.mu.Lock()
 	worktrees, terminals := c.worktrees, c.terminals
 	c.worktrees, c.terminals, c.gone = nil, nil, true
+	c.ending.add(len(terminals))
 	c.mu.Unlock()
 	for _, e := range worktrees {
 		e.wt.Close()
@@ -208,11 +218,12 @@ func (c *client) close() {
 // Close lets go of what the server keeps for its clients, and returns
 // once the programs of the terminals it closed, now or before, have
 // ended: a server that left before would leave those to go on that
-// ignore their terminal's hanging up.
+// ignore their terminal's hanging up. It takes no client after.
 func (s *Server) Close() {
 	s.mu.Lock()
 	clients := s.clients
-	s.clients = map[string]*client{}
+	s.clients, s.closed = map[string]*client{}, true
+	s.ending.add(len(clients))
 	s.mu.Unlock()
 	for _, c := range clients {
 		c.close()
@@ -241,6 +252,7 @@ func (s clientService) Bye(context.Context) error {
 	current := s.s.clients[s.name] == s.c && s.c.conn.Load() == s.conn
 	if current {
 		delete(s.s.clients, s.name)
+		s.s.ending.add(1)
 	}
 	s.s.mu.Unlock()
 	if current {

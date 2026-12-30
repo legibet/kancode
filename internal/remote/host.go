@@ -134,11 +134,11 @@ func (h *Host) Probe(d time.Duration) {
 	if c == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), d)
-	defer cancel()
-	if err := c.Call(ctx, "Client.Ping", nil); errors.Is(err, context.DeadlineExceeded) {
-		c.Close()
-	}
+	// The call itself may wait on a connection that takes nothing more,
+	// before it has a deadline to end by.
+	unanswered := time.AfterFunc(d, func() { c.Close() })
+	defer unanswered.Stop()
+	_ = c.Call(context.Background(), "Client.Ping", nil)
 }
 
 // Detach closes the host's connection, if it has one.

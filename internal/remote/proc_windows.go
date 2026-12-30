@@ -19,6 +19,7 @@ func hideWindow(cmd *exec.Cmd) {
 
 func startPTY(*exec.Cmd, TermSize) (*os.File, error) { return nil, errors.ErrUnsupported }
 func foreground(*os.File) int                        { return 0 }
+func groupLives(int) bool                            { return false }
 func killGroup(int, int)                             {}
 
 func setWinsize(*os.File, TermSize) error { return errors.ErrUnsupported }

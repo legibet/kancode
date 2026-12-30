@@ -964,6 +964,50 @@ func TestRevertWithoutTheFile(t *testing.T) {
 	}
 }
 
+// What is typed while Revert reads the file was not given up with the
+// changes before: the document keeps all of it.
+func TestRevertKeepsWhatIsTypedMeanwhile(t *testing.T) {
+	e := newEnv(t)
+	d := e.open(e.file("a.txt", "one\n"))
+	typeIn(d, "mine\n")
+	var err error
+	reverted := false
+	d.Revert(func(e error) { err, reverted = e, true })
+	typeIn(d, "more\n")
+	e.until(func() bool { return reverted })
+	if !errors.Is(err, ErrEdited) || !d.Dirty().Peek() || written(d.Buffer()) != "one\nmine\nmore\n" {
+		t.Errorf("revert: %v, dirty %v, text %q", err, d.Dirty().Peek(), written(d.Buffer()))
+	}
+}
+
+// Saved as a file another document holds, a document gives way to that
+// one, unless it was edited while the file was written: what was typed
+// then is in no file.
+func TestSaveAsOverAnOpenFileKeepsWhatIsTypedMeanwhile(t *testing.T) {
+	e := newEnv(t)
+	taken := e.file("b.txt", "theirs\n")
+	other := e.open(taken)
+	d := e.r.NewUntitled()
+	typeIn(d, "mine\n")
+	var to *Document
+	finished := false
+	d.SaveAs(taken, true, func(doc *Document, err error) {
+		if to, finished = doc, true; err != nil {
+			t.Error(err)
+		}
+	})
+	typeIn(d, "more\n")
+	e.until(func() bool { return finished })
+	if to != d || !d.Dirty().Peek() || written(d.Buffer()) != "mine\nmore\n" {
+		t.Errorf("the document handed over is other %v; d is dirty %v with %q", to == other, d.Dirty().Peek(), written(d.Buffer()))
+	}
+	to.Release()
+	e.idle(other)
+	if disk(t, taken) != "mine\n" || written(other.Buffer()) != "mine\n" {
+		t.Errorf("the file holds %q, its document %q", disk(t, taken), written(other.Buffer()))
+	}
+}
+
 func TestNotRegularFile(t *testing.T) {
 	e := newEnv(t)
 	fifo := filepath.Join(e.dir, "fifo")

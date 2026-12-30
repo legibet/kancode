@@ -84,9 +84,12 @@ func (*Host) WriteFile(_ context.Context, w host.Write) (host.Written, error) {
 	case err != nil:
 	case !info.Mode().IsRegular():
 		err = &fs.PathError{Op: "write", Path: target, Err: host.ErrNotRegular}
+	case w.Check && !w.Base.Exists:
+		// Whatever it holds, which is not read to tell.
+		return host.Written{}, &host.ConflictError{Path: target}
 	case w.Check:
 		var cur []byte
-		if cur, err = os.ReadFile(target); err == nil && (!w.Base.Exists || host.HashOf(cur) != w.Base.Hash) {
+		if cur, err = os.ReadFile(target); err == nil && host.HashOf(cur) != w.Base.Hash {
 			return host.Written{}, &host.ConflictError{Path: target}
 		}
 		if err == nil {

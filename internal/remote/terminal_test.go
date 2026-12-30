@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"path/filepath"
 	"regexp"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/legibet/kancode/internal/local"
+	"github.com/legibet/kancode/internal/rpc"
 )
 
 // shown is a terminal of a server's as a window would show it: the
@@ -240,21 +242,26 @@ func TestClosingATerminalEndsItsProgram(t *testing.T) {
 }
 
 // A server closes once the programs of its terminals have ended, those
-// that ignore the hangup killed.
+// that ignore the hangup killed: the rest of a pipeline too, whose first
+// command, which its process group is numbered by, has ended.
 func TestServerCloseEndsProgramsThatIgnoreTheHangup(t *testing.T) {
-	srv, h := terminals(t)
-	attachTo(t, srv, h)
-	s := show(t, h, t.TempDir())
-	pid := s.job(t, "trap '' HUP; ")
-	_, session := s.session(srv)
+	for _, before := range []string{"trap '' HUP; ", "trap '' HUP; true | "} {
+		t.Run(before, func(t *testing.T) {
+			srv, h := terminals(t)
+			attachTo(t, srv, h)
+			s := show(t, h, t.TempDir())
+			pid := s.job(t, before)
+			_, session := s.session(srv)
 
-	srv.Close()
-	select {
-	case <-session.reaped:
-	default:
-		t.Error("the server closed before the shell ended")
+			srv.Close()
+			select {
+			case <-session.reaped:
+			default:
+				t.Error("the server closed before the shell ended")
+			}
+			gone(t, pid)
+		})
 	}
-	gone(t, pid)
 }
 
 // A call of a connection the client replaced, arriving late, neither
@@ -296,6 +303,33 @@ func TestTerminalOpenedWithoutAConnectionTakesWhatIsTyped(t *testing.T) {
 	time.Sleep(300 * time.Millisecond) // past its wait for a size, to where it would attach
 	attachTo(t, srv, h)
 	s.await(t, "late-10")
+}
+
+// What is typed to a terminal whose shell has not started waits through
+// an attempt to attach that fails, though the attempt had taken it to
+// send.
+func TestTerminalKeepsWhatIsTypedThroughAFailedAttach(t *testing.T) {
+	rt := NewHost("test").OpenTerminal("/", terminal.CursorBar)
+	defer rt.Close()
+	_, _ = rt.Write([]byte("echo kept\n"))
+	a, b := net.Pipe()
+	defer b.Close()
+	go func() { _, _ = io.Copy(io.Discard, b) }()
+	conn, err := rpc.NewClient(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn.Close()
+	for range 200 {
+		if _, err := rt.attach(t.Context(), conn); err == nil {
+			t.Fatal("attached over a closed connection")
+		}
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if string(rt.pending.Data) != "echo kept\n" {
+		t.Errorf("%q waits to be sent", rt.pending.Data)
+	}
 }
 
 // A host made anew, as the window of a machine closed without a

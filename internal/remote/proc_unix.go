@@ -57,13 +57,21 @@ func foreground(f *os.File) int {
 	return group
 }
 
-// killGroup kills the processes of the group, if it is one of the
-// session given still: the number of a group that ended may be
-// another's by now.
+// groupLives reports whether the process group has a process left.
+func groupLives(group int) bool {
+	return syscall.Kill(-group, 0) == nil
+}
+
+// killGroup kills the processes of the group, which was one of the
+// session given, unless its number is another's by now: that of a group
+// with none left may be given to a new process. One whose first process
+// ended keeps its number while it has others, as the rest of a pipeline
+// does, and is the same group still.
 func killGroup(group, session int) {
-	if id, err := unix.Getsid(group); err == nil && id == session {
-		_ = syscall.Kill(-group, syscall.SIGKILL)
+	if id, err := unix.Getsid(group); err == nil && id != session {
+		return
 	}
+	_ = syscall.Kill(-group, syscall.SIGKILL)
 }
 
 // setWinsize tells the program of the terminal f the size of its

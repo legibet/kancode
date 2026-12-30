@@ -193,6 +193,9 @@ var (
 	ErrUntitled = errors.New("document: an untitled document is saved with Save As")
 	ErrRemoved  = errors.New("document: the worktree was removed; save the document with Save As")
 	ErrReadOnly = errors.New("document: the document is read-only")
+	// ErrEdited is the failure of dropping a document's changes when it
+	// was edited while its file was read: those edits no one gave up.
+	ErrEdited = errors.New("document: the document was edited meanwhile")
 )
 
 // Open opens the document of the file at path, or finds it open, and
@@ -684,7 +687,8 @@ func decodeDisk(f host.File) diskFile {
 // counting as unsaved. An untitled document empties. The changes go as
 // well when the file can't be read, as on a machine that is not
 // connected, which done is told: the text then follows the file once it
-// can be read.
+// can be read. They are the changes it has as Revert is called: edited
+// before the file was read, the document stays as it is (ErrEdited).
 func (d *Document) Revert(done func(error)) {
 	if done == nil {
 		done = func(error) {}
@@ -695,11 +699,17 @@ func (d *Document) Revert(done func(error)) {
 		d.r.post(func() { done(nil) })
 		return
 	}
+	before := stampOf(d.buf)
 	d.run(func(next func()) {
 		path := d.key
 		go func() {
 			f := d.r.readDisk(path, host.Hash{})
 			d.r.post(func() {
+				if !d.closed && stampOf(d.buf) != before {
+					done(ErrEdited)
+					next()
+					return
+				}
 				if f.err != nil && !d.closed {
 					// Whatever the file holds is news to the document.
 					d.unsure = nil

@@ -57,10 +57,12 @@ const (
 	termKill = 3 * time.Second
 )
 
-// endings counts the terminals closed whose programs have not ended
-// yet, for the server to wait for before it leaves. Unlike a
-// sync.WaitGroup, it may be added to while it is waited for: a terminal
-// may close as the server does.
+// endings counts what the server is letting go of and has not seen to
+// its end: the clients being closed, and the terminals closed whose
+// programs still run. The server waits for them before it leaves. Each
+// is counted under the lock that takes it from where the server keeps
+// it, so that the server closing finds it either there or counted.
+// Unlike a sync.WaitGroup, it may be added to while it is waited for.
 type endings struct {
 	mu   sync.Mutex
 	n    int
@@ -73,22 +75,21 @@ func newEndings() *endings {
 	return e
 }
 
-// run runs f, which sees a closed terminal's programs to their end.
-func (e *endings) run(f func()) {
+func (e *endings) add(n int) {
 	e.mu.Lock()
-	e.n++
+	e.n += n
 	e.mu.Unlock()
-	go func() {
-		f()
-		e.mu.Lock()
-		if e.n--; e.n == 0 {
-			e.none.Broadcast()
-		}
-		e.mu.Unlock()
-	}()
 }
 
-// wait returns once nothing runs.
+func (e *endings) done() {
+	e.mu.Lock()
+	if e.n--; e.n == 0 {
+		e.none.Broadcast()
+	}
+	e.mu.Unlock()
+}
+
+// wait returns once nothing is counted.
 func (e *endings) wait() {
 	e.mu.Lock()
 	for e.n > 0 {
@@ -102,8 +103,12 @@ type termSession struct {
 	term   *terminal.Terminal
 	mirror *terminal.Mirror
 	cmd    *exec.Cmd
-	pty    *os.File      // the terminal's other end
-	ending *endings      // the server's, which the session is counted in from its closing until its programs ended
+	pty    *os.File // the terminal's other end
+	ending *endings // the server's, which the session is counted in from its closing until its programs ended
+	// taking is held as a client attaches and as what a client sent is
+	// taken, so that what the client attached before sent is not taken
+	// after: a size or a key of a connection replaced, arriving late.
+	taking sync.Mutex
 	wake   chan struct{} // there may be something to send
 	typed  chan struct{} // a key was typed
 	done   chan struct{} // closed with the session
@@ -291,19 +296,21 @@ func (t *termSession) running() bool {
 }
 
 // attach has the terminal send to emit from now on, in place of whoever
-// it sent to, and returns what ends that, or nil when live reports that
-// the connection asking is no longer its client's: the one made since
-// may have attached, which a late call is not to undo. A client that has
-// chunks of the stream as it stands goes on from them; another screen,
-// or one that missed some, starts over.
-func (t *termSession) attach(a TermAttach, emit func(TermOutput), live func() bool) (detach func()) {
+// it sent to, and returns the attachment's number, for input and detach,
+// or 0 when live reports that the connection asking is no longer its
+// client's: the one made since may have attached, which a late call is
+// not to undo. A client that has chunks of the stream as it stands goes
+// on from them; another screen, or one that missed some, starts over.
+func (t *termSession) attach(a TermAttach, emit func(TermOutput), live func() bool) (mine uint64) {
+	t.taking.Lock()
+	defer t.taking.Unlock()
 	t.mu.Lock()
 	if !live() {
 		t.mu.Unlock()
-		return nil
+		return 0
 	}
 	t.attached++
-	mine := t.attached
+	mine = t.attached
 	t.emit, t.told = emit, false
 	if acked := t.seq - uint64(len(t.unacked)); a.Have == 0 || a.Have < acked || a.Have > t.seq {
 		t.restart = true
@@ -320,13 +327,17 @@ func (t *termSession) attach(a TermAttach, emit func(TermOutput), live func() bo
 		t.term.UseTheme(a.Colors.theme())
 	}
 	t.poke()
-	return func() {
-		t.mu.Lock()
-		if t.attached == mine {
-			t.emit = nil
-		}
-		t.mu.Unlock()
+	return mine
+}
+
+// detach ends the attachment numbered mine, unless another took its
+// place.
+func (t *termSession) detach(mine uint64) {
+	t.mu.Lock()
+	if t.attached == mine {
+		t.emit = nil
 	}
+	t.mu.Unlock()
 }
 
 // ack forgets the chunks up to seq, which the client's terminal took;
@@ -338,8 +349,17 @@ func (t *termSession) ack(seq uint64) {
 	}
 }
 
-// input takes what the client sends.
-func (t *termSession) input(m TermInput) {
+// input takes what the client of the attachment numbered mine sends,
+// while that is the terminal's attachment.
+func (t *termSession) input(mine uint64, m TermInput) {
+	t.taking.Lock()
+	defer t.taking.Unlock()
+	t.mu.Lock()
+	current := t.attached == mine
+	t.mu.Unlock()
+	if !current {
+		return
+	}
 	if m.Colors != nil {
 		t.term.UseTheme(m.Colors.theme())
 	}
@@ -523,30 +543,39 @@ func (t *termSession) dir() string {
 
 // close ends the terminal and its programs: closing the terminal hangs
 // it up, which the shell and the command it runs are told (SIGHUP), and
-// those that go on all the same are killed. What a shell took off the
-// terminal goes on, as it would after any terminal: the jobs it runs in
-// the background, unless it ends them itself, and those started with
-// nohup.
+// those that go on all the same are killed after termKill. What a shell
+// took off the terminal goes on, as it would after any terminal: the
+// jobs it runs in the background, unless it ends them itself, and those
+// started with nohup.
+//
+// It is called once, by whoever took the terminal from its client's,
+// having counted it in t.ending as it did.
 func (t *termSession) close() {
 	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
-		return
-	}
 	t.closed = true
 	t.mu.Unlock()
 	close(t.done)
 	shell := t.cmd.Process.Pid
-	running := foreground(t.pty)
+	job := foreground(t.pty)
+	if job == shell {
+		job = 0
+	}
 	t.mirror.Close()
 	t.term.Close()
-	t.ending.run(func() {
+	go func() {
+		defer t.ending.done()
+		end := time.Now().Add(termKill)
 		select {
 		case <-t.reaped:
 		case <-time.After(termKill):
 		}
-		if running != 0 && running != shell {
-			killGroup(running, shell)
+		// The command has as long as the shell had, though the shell
+		// left at once.
+		for job != 0 && groupLives(job) && time.Now().Before(end) {
+			time.Sleep(termKill / 60)
+		}
+		if job != 0 {
+			killGroup(job, shell)
 		}
 		select {
 		case <-t.reaped:
@@ -555,7 +584,7 @@ func (t *termSession) close() {
 		}
 		killGroup(shell, shell)
 		<-t.reaped
-	})
+	}()
 }
 
 // ErrNoTerminal is the failure of attaching to a terminal the server
@@ -605,15 +634,15 @@ func (s terminalService) Attach(ctx context.Context, a TermAttach, in <-chan Ter
 	if err != nil {
 		return err
 	}
-	detach := t.attach(a, emit, s.live)
-	if detach == nil {
+	mine := t.attach(a, emit, s.live)
+	if mine == 0 {
 		return context.Canceled
 	}
-	defer detach()
+	defer t.detach(mine)
 	for {
 		select {
 		case m := <-in:
-			t.input(m)
+			t.input(mine, m)
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-t.done:
@@ -665,6 +694,7 @@ func (c *client) closeTerminals(match func(id uint64) bool, closed ...uint64) {
 			c.closedTerminals[id] = true
 		}
 	}
+	c.ending.add(len(ended))
 	c.mu.Unlock()
 	for _, t := range ended {
 		t.close()

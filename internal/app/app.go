@@ -49,6 +49,7 @@ type App struct {
 	// SSH that have a window, by their id.
 	local               *machine
 	remotes             map[string]*machine
+	leaving             map[string]<-chan struct{} // by machine, closed once the link last let go of has ended
 	localHistoryEnabled *ui.Signal[bool]
 	timelineHideLocal   *ui.Signal[bool]
 	timelineHideGit     *ui.Signal[bool]
@@ -82,7 +83,7 @@ func Run() {
 	a.timelineHideLocal = ui.NewSignal(a.state.TimelineHideLocal)
 	a.timelineHideGit = ui.NewSignal(a.state.TimelineHideGit)
 	a.local = newLocalMachine(a)
-	a.remotes = map[string]*machine{}
+	a.remotes, a.leaving = map[string]*machine{}, map[string]<-chan struct{}{}
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		a.openArgs(args, workingDir)
 	})

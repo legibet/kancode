@@ -197,7 +197,8 @@ func (d *Document) wrote(nb baseline, snap editor.Snapshot) {
 // old file follow it. If the file is open in another document, that one
 // checks the file as after any external change, and d gives up its
 // changes, which the file now holds, as VS Code reverts a file saved
-// under another name.
+// under another name. Edited while the file was written, d holds changes
+// no file has: it stays as it is, and is the document done gets.
 func (d *Document) SaveAs(path string, replace bool, done func(*Document, error)) {
 	if d.closed || d.format.Peek().ReadOnly != "" {
 		err := ErrReadOnly
@@ -213,7 +214,7 @@ func (d *Document) SaveAs(path string, replace bool, done func(*Document, error)
 	d.saves++
 	d.saving.Set(true)
 	d.run(func(next func()) {
-		snap := d.buf.Snapshot()
+		snap, at := d.buf.Snapshot(), stampOf(d.buf)
 		enc, maxBefore := d.format.Peek().Encoding, d.r.maxBefore
 		go func() {
 			data := Encode(snap, enc)
@@ -223,7 +224,7 @@ func (d *Document) SaveAs(path string, replace bool, done func(*Document, error)
 			d.r.post(func() {
 				var to *Document
 				if err == nil {
-					to = d.savedAs(w.Path, writtenBase(w, data), snap)
+					to = d.savedAs(w.Path, writtenBase(w, data), snap, stampOf(d.buf) != at)
 					to.refs++
 					if d.r.onSave != nil {
 						d.r.onSave(SaveEvent{
@@ -248,10 +249,14 @@ func (d *Document) SaveAs(path string, replace bool, done func(*Document, error)
 }
 
 // savedAs moves d to the file at key, which was written with snap of its
-// text, or hands the file to the document already holding it.
-func (d *Document) savedAs(key string, nb baseline, snap editor.Snapshot) *Document {
+// text, or hands the file to the document already holding it, unless d
+// was edited since snap.
+func (d *Document) savedAs(key string, nb baseline, snap editor.Snapshot, edited bool) *Document {
 	if other := d.r.docs[key]; other != nil && other != d {
 		other.Check()
+		if edited {
+			return d
+		}
 		if d.name != "" {
 			d.clean()
 		} else {

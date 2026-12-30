@@ -258,15 +258,19 @@ func (t *Terminal) attach(ctx context.Context, conn *rpc.Client) (exited bool, e
 	t.pending.Size, t.pending.Colors, t.pending.Ack = nil, nil, 0
 	t.mu.Unlock()
 	feed, fed := make(chan TermInput), make(chan struct{})
+	var untaken []byte // what was typed and taken to send, but not sent
 	// Nothing is taken to send over this connection once it has ended:
 	// what is typed then is the next one's. Typed to a terminal the
-	// server was not heard from yet, it still waits.
+	// server was not heard from yet, it still waits, with what this
+	// connection was not given of it.
 	defer func() {
 		cancel()
 		<-fed
 		t.mu.Lock()
 		if t.begun {
 			t.away, t.pending = true, TermInput{}
+		} else {
+			t.pending.Data = append(untaken, t.pending.Data...)
 		}
 		t.mu.Unlock()
 	}()
@@ -281,6 +285,7 @@ func (t *Terminal) attach(ctx context.Context, conn *rpc.Client) (exited bool, e
 				select {
 				case feed <- m:
 				case <-ctx.Done():
+					untaken = m.Data
 					return
 				}
 			}

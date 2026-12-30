@@ -51,6 +51,7 @@ type link struct {
 	target remote.Target
 	host   *remote.Host
 	stop   context.CancelFunc
+	ended  chan struct{} // closed once it has let go of the machine
 	retry  chan struct{} // the user asks to try now
 
 	mu      sync.Mutex
@@ -62,7 +63,6 @@ type link struct {
 	// the attempt was turned down, by the user or so, and answered that
 	// the user answered one.
 	unasked, declined, answered bool
-	left                        bool // the app is done with the machine (bye)
 }
 
 // Why a machine is not connected, in the app's words where ssh's would
@@ -81,7 +81,22 @@ var retryDelays = []time.Duration{0, time.Second, 2 * time.Second, 5 * time.Seco
 // for the user before the machine was ever connected, and once ssh asks
 // something: connecting again as the user asks then puts ssh's questions
 // to them, and what they answer failing is theirs to see.
-func (l *link) run(ctx context.Context) {
+//
+// It starts once the link before it to the same machine has ended (nil
+// for none), and ends by telling the server that the app is done with
+// the machine, over the connection it has then: the server stops what
+// it ran for this KanCode. One link's connections thus never arrive
+// among another's, which the server would take for the newer session.
+func (l *link) run(ctx context.Context, before <-chan struct{}) {
+	defer close(l.ended)
+	if before != nil {
+		<-before
+	}
+	defer func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		l.host.Bye(ctx)
+	}()
 	dialer := &remote.Dialer{
 		Servers: remote.Servers{Dir: os.Getenv("KANCODE_SERVER_DIR"), Cache: userFile("Servers")},
 	}
@@ -101,22 +116,14 @@ func (l *link) run(ctx context.Context) {
 		l.set(connState{phase: phase, step: "Connecting…"})
 		dialer.Progress = func(step string, done float64) { l.set(connState{phase: phase, step: step, done: done}) }
 		l.mu.Lock()
-		left := l.left
 		l.unasked, l.declined, l.answered = !asked, false, false
 		l.mu.Unlock()
-		if left {
-			return
-		}
 		lost, err := l.connect(ctx, dialer)
 		if ctx.Err() != nil {
 			return
 		}
-		if asked || err == nil {
-			// Asked for again while it was being done.
-			select {
-			case <-l.retry:
-			default:
-			}
+		if asked {
+			l.asksNoMore() // asked for again while it was being done
 		}
 		if err == nil {
 			was, asked, attempt = true, false, 0
@@ -127,6 +134,9 @@ func (l *link) run(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			}
+			// Whoever asked while it was connected asked for nothing: a
+			// window that still showed the attempt before.
+			l.asksNoMore()
 			l.mu.Lock()
 			l.declined, l.answered = false, false
 			l.mu.Unlock()
@@ -160,6 +170,14 @@ func (l *link) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+// asksNoMore forgets that the user asked for an attempt.
+func (l *link) asksNoMore() {
+	select {
+	case <-l.retry:
+	default:
 	}
 }
 
@@ -312,13 +330,13 @@ func (a *App) remoteMachine(t remote.Target) *machine {
 	m := newMachine(a, h, filepath.Join(dir, "Backups"), filepath.Join(dir, "History"))
 	m.id = id
 	ctx, stop := context.WithCancel(context.Background())
-	m.link = &link{m: m, target: t, host: h, stop: stop, retry: make(chan struct{}, 1),
+	m.link = &link{m: m, target: t, host: h, stop: stop, ended: make(chan struct{}), retry: make(chan struct{}, 1),
 		state: connState{phase: connConnecting}, changed: make(chan struct{})}
 	m.conn.Set(m.link.state)
 	a.remotes[id] = m
 	m.restoreBackups()
 	m.history.PruneAsync()
-	go m.link.run(ctx)
+	go m.link.run(ctx, a.leaving[id])
 	return m
 }
 
@@ -334,21 +352,8 @@ func (a *App) left(m *machine) {
 	if err := m.docs.Flush(); err != nil {
 		log.Printf("back up documents of %s: %v", m.id, err)
 	}
-	go m.link.bye()
-}
-
-// bye tells the server the app is done with the machine, and ends the
-// connection.
-func (l *link) bye() {
-	// No connection is made from here on: one made as the server is
-	// told would be for it to keep.
-	l.mu.Lock()
-	l.left = true
-	l.mu.Unlock()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	l.host.Bye(ctx)
-	l.stop()
+	m.link.stop()
+	a.leaving[m.id] = m.link.ended
 }
 
 // byeAll lets go of every remote machine as the app quits, waiting
@@ -357,7 +362,13 @@ func (l *link) bye() {
 func (a *App) byeAll() {
 	var all sync.WaitGroup
 	for _, m := range a.remotes {
-		all.Go(m.link.bye)
+		all.Go(func() {
+			m.link.stop()
+			<-m.link.ended
+		})
+	}
+	for _, ended := range a.leaving {
+		all.Go(func() { <-ended })
 	}
 	all.Wait()
 }
