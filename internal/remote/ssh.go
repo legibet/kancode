@@ -292,10 +292,11 @@ func (c *sshConn) step() (string, error) {
 func (c *sshConn) Read(p []byte) (int, error)  { return c.out.Read(p) }
 func (c *sshConn) Write(p []byte) (int, error) { return c.in.Write(p) }
 
-// Close ends the connection, and returns once ssh has left: it does as
-// its input closes, having sent what it was given, and is killed if it
-// has not shortly after, as when the network takes nothing more. An app
-// that quits once its connections are closed thus leaves no ssh behind.
+// Close ends the connection, and returns once ssh has left or was
+// killed: it leaves as its input closes, having sent what it was given,
+// and is killed if it has not shortly after, as when the network takes
+// nothing more. An app that quits once its connections are closed thus
+// leaves no ssh behind. Called again, it returns with the first call.
 func (c *sshConn) Close() error {
 	c.close.Do(func() {
 		c.in.Close()

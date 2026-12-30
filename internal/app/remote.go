@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -96,10 +97,16 @@ func (l *link) run(ctx context.Context, before <-chan struct{}) {
 	if ctx.Err() != nil {
 		return
 	}
+	var conn io.Closer // the connection made last
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		l.host.Bye(ctx)
+		// Whoever closed the connection, or is closing it: this returns
+		// once its ssh has left, which the app waits for as it quits.
+		if conn != nil {
+			conn.Close()
+		}
 	}()
 	dialer := &remote.Dialer{
 		Servers: remote.Servers{Dir: os.Getenv("KANCODE_SERVER_DIR"), Cache: userFile("Servers")},
@@ -122,7 +129,10 @@ func (l *link) run(ctx context.Context, before <-chan struct{}) {
 		l.mu.Lock()
 		l.unasked, l.declined, l.answered = !asked, false, false
 		l.mu.Unlock()
-		lost, err := l.connect(ctx, dialer)
+		made, lost, err := l.connect(ctx, dialer)
+		if made != nil {
+			conn = made
+		}
 		if ctx.Err() != nil {
 			return
 		}
@@ -185,12 +195,15 @@ func (l *link) asksNoMore() {
 	}
 }
 
-func (l *link) connect(ctx context.Context, d *remote.Dialer) (lost <-chan struct{}, err error) {
-	conn, err := d.Dial(ctx, l.target)
+// connect makes a connection to the machine and gives it to the host:
+// lost is closed as it ends.
+func (l *link) connect(ctx context.Context, d *remote.Dialer) (conn io.Closer, lost <-chan struct{}, err error) {
+	c, err := d.Dial(ctx, l.target)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return l.host.Attach(ctx, conn)
+	lost, err = l.host.Attach(ctx, c)
+	return c, lost, err
 }
 
 func (l *link) set(st connState) {
