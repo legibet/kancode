@@ -394,7 +394,7 @@ func (a *App) byeAll() {
 	}()
 	select {
 	case <-told:
-	case <-time.After(3 * time.Second):
+	case <-time.After(4 * time.Second):
 	}
 }
 
