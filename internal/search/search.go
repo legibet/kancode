@@ -9,10 +9,11 @@
 // Files are searched in parallel. Before running the regexp on a file the
 // matcher looks for the literals every match must contain, taken from the
 // parsed regexp, and skips files that lack them; in files that have them it
-// runs the regexp only on the lines that do. Open documents are searched in
-// their in-memory text instead of the file on disk. Results stream per
-// file and carry the replacement text of each match, for the app to preview
-// and apply to documents itself.
+// runs the regexp only on the lines that do. Results stream per file and
+// carry the replacement text of each match, for the app to preview and
+// apply to documents itself. The app searches the text of open documents
+// itself (Matcher), in place of what the files of the same paths hold:
+// the search may run on another machine, which has only the files.
 package search
 
 import (

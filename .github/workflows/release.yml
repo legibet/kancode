@@ -53,8 +53,30 @@ jobs:
             exit 1
           fi
 
-  build:
+  # The servers KanCode installs on the machines it connects to over SSH,
+  # built once: every app of the release names them by the same hashes
+  # (internal/remote/servers.json) and downloads them from the release.
+  servers:
     needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build
+        run: go run ./scripts/build-server -release "${GITHUB_REF_NAME#v}" servers
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-servers
+          path: servers/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: servers-manifest
+          path: internal/remote/servers.json
+
+  build:
+    needs: servers
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -69,6 +91,10 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
+      - uses: actions/download-artifact@v8
+        with:
+          name: servers-manifest
+          path: internal/remote
       - name: Install NSIS for Windows installers
         if: matrix.name == 'Windows'
         run: sudo apt-get update && sudo apt-get install -y nsis

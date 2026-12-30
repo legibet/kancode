@@ -1,6 +1,7 @@
 package remote
 
 import (
+	"cmp"
 	"context"
 	"os"
 	"path/filepath"
@@ -52,7 +53,9 @@ func TestParseTarget(t *testing.T) {
 // TestSSH connects to a real machine, which it leaves with KanCode's
 // server installed: one for tests, named by $KANCODE_TEST_SSH, whose
 // password, if it asks for one, is $KANCODE_TEST_SSH_PASSWORD. The
-// servers come from $KANCODE_SERVER_DIR. The user's known hosts are left
+// servers come from $KANCODE_SERVER_DIR; $KANCODE_TEST_SSH_PROGRAM stands in
+// for ssh, as a script that runs the command here does to try this
+// computer as the machine. The user's known hosts are left
 // alone: the host's key is taken on trust into a file of the test.
 func TestSSH(t *testing.T) {
 	where := os.Getenv("KANCODE_TEST_SSH")
@@ -70,7 +73,7 @@ func TestSSH(t *testing.T) {
 	if err := os.WriteFile(config, []byte("UserKnownHostsFile "+filepath.Join(dir, "known_hosts")+"\nStrictHostKeyChecking ask\nIdentityAgent none\nIdentitiesOnly yes\nPubkeyAuthentication "+yesNo(os.Getenv("KANCODE_TEST_SSH_PASSWORD") == "")+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\nexec /usr/bin/ssh -F "+config+" \"$@\"\n"), 0o700); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "ssh"), []byte("#!/bin/sh\nexec "+cmp.Or(os.Getenv("KANCODE_TEST_SSH_PROGRAM"), "/usr/bin/ssh")+" -F "+config+" \"$@\"\n"), 0o700); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))

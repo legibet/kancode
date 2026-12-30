@@ -33,6 +33,13 @@ Implementation: `internal/app/{window,project,session,state,cli}.go` and `resour
   - **Rejected**: opening a lone file's parent directory as a project when no window is open (opening a file under `~` or `/` would scan and watch the entire home directory or disk continuously).
 - Non-empty projectless windows persist their tabs in `State.json`, as no project keeps them.
 
+## Projects on Other Machines
+
+- A window shows files of one machine. A project on another machine ([remote.md](remote.md)) is remembered in `State.json` under `ssh://<target><path>`, so Open Recent, the sidebar's project list, and restored windows treat it like a local one; local keys are plain paths, unchanged.
+- Listing remote projects never connects to their machines: only local projects are checked for existence. Choosing one opens a window of the machine that shows the connection being made, then the project.
+- A window changes machines only while it is empty. A project of another machine chosen in a non-empty window opens in a new window.
+- A restored remote window that has not reached its machine yet is saved under the project it waits for. Remote windows without a project are not restored; their unsaved text stays in the machine's backups and reopens with its next window.
+
 ## Saving the State
 
 - `State.json` is saved on quit and one second after tabs or windows stop changing, so a crash loses little of the layout. While the previous run's windows are still reopening, it is not saved, which would drop those still to come.

@@ -1,6 +1,6 @@
 # Documents, Saving, and Local History
 
-Implementation: `internal/document`, `internal/localhistory`, and `internal/app/{documents,watch,timeline}.go`.
+Implementation: `internal/document`, `internal/localhistory`, `internal/local` (file identity, atomic writes, watching), and `internal/app/{documents,watch,timeline}.go`. Documents read and write through `host.Files`, so everything here holds for a project on another machine too ([remote.md](remote.md)); each machine has its own document registry, backups, and Local History.
 
 ## Separation and Identity
 
@@ -25,6 +25,7 @@ Implementation: `internal/document`, `internal/localhistory`, and `internal/app/
 - Before writing, compare the current disk **content hash** against the baseline (stronger than VS Code's mtime+size check, which silently overwrites same-size external edits).
 - Write atomically via temp file + `fsync` + mode copy + `rename` in the same directory (following symlinks to their target), falling back to in-place write when multiple hard links exist or ownership cannot be preserved. Unlike VS Code's default truncate-in-place, failures preserve the original file and concurrent readers never see half-written contents.
 - Own writes are identified on watcher events by matching the updated baseline hash, never by suppressing events for a time window.
+- A save whose answer was lost with the connection (`host.ErrUnanswered`) leaves the document dirty and "unsure": the next read of the file tells by its hash whether the write landed, and adopts it as saved if nothing was edited since. A save that was never sent (`host.ErrOffline`) is simply a failed save.
 
 ## Hot Exit
 
@@ -34,6 +35,6 @@ Implementation: `internal/document`, `internal/localhistory`, and `internal/app/
 ## Local History and Timeline
 
 - Record snapshots asynchronously only after completed KanCode writes, never from external file-watcher events. When disk bytes prior to writing differ from both the latest history entry and the new bytes, also record a `Before Save` snapshot so external edits made before manual saving remain recoverable.
-- Store snapshots under the user data directory (`History/`) with private permissions (`0700`/`0600`), never falling back to a shared temp directory. File-tree renames/moves migrate history; external moves are not guessed.
+- Store snapshots under the user data directory (`History/`, and `Remote/<hash of the ssh target>/` for another machine's files and backups) with private permissions (`0700`/`0600`), never falling back to a shared temp directory. File-tree renames/moves migrate history; external moves are not guessed.
 - Timeline Git history uses `git log --follow` with a pinned HEAD and growing limit (never `--skip`, which shifts pages when HEAD moves), queries lazily only when expanded, and keeps working sources visible when another source fails to load.
 - Restore edits through the shared document as a single undoable edit preserving line endings and saves through normal conflict detection, rather than overwriting the file directly on disk.

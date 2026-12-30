@@ -5,8 +5,13 @@ Lightweight native code editor written in pure Go and MyGo.
 ## Package Layout
 
 - `main.go`: process entry point (`e2e.go` adds the `mygo-automation` endpoint under the `e2e` build tag).
+- `cmd/kancode-server`: the server KanCode installs on machines it reaches over SSH (Unix only).
 - `internal/app`: windows, project/worktree sessions, state persistence, commands, and views.
-- `internal/document`: shared file model, encoding/line endings, atomic saves, conflict detection, and Hot Exit backups.
+- `internal/host`: the interface to a project's machine (files, Git, watching, search, symbols) and its conformance suite (`hosttest`).
+- `internal/local`: `host.Host` for this computer: file identity, atomic writes, watching.
+- `internal/remote`: `host.Host` over SSH: server, client, ssh dialer and askpass, terminals, server archives.
+- `internal/rpc`: method calls over one multiplexed connection (yamux, gob).
+- `internal/document`: shared file model, encoding/line endings, conflict detection, and Hot Exit backups.
 - `internal/localhistory`: per-file snapshot store recorded on writes.
 - `internal/git`: Git service over the system `git` CLI.
 - `internal/fileindex`: per-worktree file list for Quick Open and global search.
@@ -30,6 +35,7 @@ go tool mygo vet .        # checks MyGo views (signals, element creation)
 golangci-lint run         # govet, staticcheck, depguard (.golangci.yml)
 go fix -diff ./...        # standard library modernizations
 go tool mygo dev          # run with live reload
+go run ./scripts/build-server <dir>   # server archives; set KANCODE_SERVER_DIR=<dir> to use Remote SSH from source
 ```
 
 ## MyGo
@@ -43,6 +49,7 @@ Read the relevant document before changing behavior in its area:
 - [docs/architecture.md](docs/architecture.md): interaction baseline, stack choices (pure Go, upstream MyGo, system `git`), and platform tiers.
 - [docs/workspace.md](docs/workspace.md): one-window-per-project model, worktree sessions, opening vs switching projects, `git init` adoption, and loose files.
 - [docs/ui.md](docs/ui.md): status bar branch placement, Primer theme, icon and hover rules, `settings.json` and per-tab toggles, zoom, keymap dispatch, Quick Input, and terminal titles.
+- [docs/remote.md](docs/remote.md): projects on other machines over SSH: the `host.Host` seam, connection and server lifetimes, protocol, mirrored terminals, server distribution, and supported machines.
 - [docs/documents.md](docs/documents.md): document identity, encoding/line-ending invariants, `HintsOnly` watching, reload semantics, atomic saves with hash conflict checks, Hot Exit, and Local History / Timeline.
 - [docs/git-and-diff.md](docs/git-and-diff.md): Git CLI invariants, snapshot-checked writes, merge-base comparison, and single-file diff layout rules.
 - [docs/search-and-symbols.md](docs/search-and-symbols.md): fuzzy scorer choice, pure-Go search trade-offs, non-LSP tree-sitter symbols, and standalone grammar imports.
@@ -51,7 +58,7 @@ Read the relevant document before changing behavior in its area:
 
 ## Releases
 
-`.github/workflows/release.yml` builds all platforms, signs auto-updates (`MYGO_UPDATER_PRIVATE_KEY`), generates `SHA256SUMS`, and publishes a GitHub Release when a `v*` tag is pushed:
+`.github/workflows/release.yml` builds the server archives and all platforms (the apps embed the archives' hashes), signs auto-updates (`MYGO_UPDATER_PRIVATE_KEY`), generates `SHA256SUMS`, and publishes a GitHub Release when a `v*` tag is pushed:
 
 1. Run `golangci-lint run && go tool mygo vet . && CGO_ENABLED=0 go test ./... && go test -race ./...`.
 2. Bump `"version"` in `mygo.json` (without leading `v`) and add a matching `## <version>` section in `CHANGELOG.md` (embedded into update manifests and used as GitHub Release notes).
