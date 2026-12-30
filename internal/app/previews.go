@@ -126,8 +126,7 @@ func (m *machine) fetchPDF(ctx context.Context, path, dir string) (string, error
 	if err != nil {
 		return "", err
 	}
-	// The machine by its address: it lasts as long as the app.
-	id := fmt.Sprintf("%p\x00%s\x00%d\x00%d", m, info.Path, info.Size, info.ModTime.UnixNano())
+	id := fmt.Sprintf("%s\x00%s\x00%d\x00%d", m.id, info.Path, info.Size, info.ModTime.UnixNano())
 	file := filepath.Join(dir, fmt.Sprintf("%x.pdf", host.HashOf([]byte(id))))
 	if _, err := os.Stat(file); err == nil {
 		return file, nil

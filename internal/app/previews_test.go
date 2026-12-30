@@ -51,7 +51,7 @@ func TestFetchPDF(t *testing.T) {
 	}
 
 	h := newHost("one")
-	m, other := &machine{Host: h}, &machine{Host: newHost("two")}
+	m, other := &machine{Host: h, id: "box"}, &machine{Host: newHost("two"), id: "other"}
 	first := fetch(m, "one")
 	if again := fetch(m, "one"); again != first || h.reads != 1 {
 		t.Errorf("fetched an unchanged file %d times, to %s and %s", h.reads, first, again)

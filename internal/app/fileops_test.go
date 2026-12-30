@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -111,6 +112,8 @@ func TestNameTakenOnMachine(t *testing.T) {
 // as taken, it stays there with the note, and can be entered again.
 func TestNameRefused(t *testing.T) {
 	sess := testSession(t)
+	h := creatingHost{sess.machine.Host, make(chan struct{}, 3)}
+	sess.machine.Host = h
 	tree := sess.tree
 	if err := os.Mkdir(filepath.Join(sess.root, "docs"), 0o777); err != nil {
 		t.Fatal(err)
@@ -148,6 +151,22 @@ func TestNameRefused(t *testing.T) {
 	if tree.edit.Peek() != nil {
 		t.Error("the field left stays")
 	}
+	// The file was to be made three times, and none of these goes on once
+	// the test's directory is taken away.
+	for range 3 {
+		<-h.created
+	}
+}
+
+// creatingHost tells of every file it was asked to make, once it answered.
+type creatingHost struct {
+	host.Host
+	created chan struct{}
+}
+
+func (h creatingHost) Create(ctx context.Context, p string, dir bool) error {
+	defer func() { h.created <- struct{}{} }()
+	return h.Host.Create(ctx, p, dir)
 }
 
 // What an operation made or took away shows at once, before its folder
