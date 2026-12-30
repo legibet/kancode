@@ -6,8 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
+	"path"
 	"slices"
 	"time"
 
@@ -16,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/legibet/kancode/internal/document"
 	"github.com/legibet/kancode/internal/git"
+	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/localhistory"
 )
 
@@ -81,15 +81,12 @@ func (tl *timeline) stopGit() {
 
 // onDocumentSaved forwards completed document saves into the local history
 // store on the main thread.
-func (a *App) onDocumentSaved(ev document.SaveEvent) {
-	if a.history == nil {
-		return
-	}
+func (m *machine) onDocumentSaved(ev document.SaveEvent) {
 	src := localhistory.SourceSave
 	if ev.Source == document.SaveRestore {
 		src = localhistory.SourceRestore
 	}
-	a.history.Record(localhistory.Record{
+	m.history.Record(localhistory.Record{
 		Path:      ev.Path,
 		Source:    src,
 		HasBefore: ev.HasBefore,
@@ -102,9 +99,9 @@ func (a *App) onDocumentSaved(ev document.SaveEvent) {
 
 // onHistoryChanged runs off the main thread after local history mutates,
 // refreshing any open Timeline showing an affected file.
-func (a *App) onHistoryChanged(paths []string) {
-	a.post(func() {
-		for _, w := range a.windows {
+func (m *machine) onHistoryChanged(paths []string) {
+	m.app.post(func() {
+		for _, w := range m.windows() {
 			if w.closed || !w.timelineOpen.Peek() {
 				continue
 			}
@@ -250,8 +247,8 @@ func (sess *Session) loadTimelineLocal(abs string) {
 	tl := sess.timeline
 	tl.localGen++
 	gen := tl.localGen
-	hist := sess.win.app.history
-	if abs == "" || hist == nil {
+	hist := sess.machine.history
+	if abs == "" {
 		tl.local.Set(nil)
 		tl.localErr.Set(nil)
 		return
@@ -302,10 +299,10 @@ func (sess *Session) showTimelineGit(abs string) {
 // timelineGitPath returns the repo-relative path to query at HEAD for abs,
 // following a staged rename back to its HEAD spelling.
 func (sess *Session) timelineGitPath(abs string) (string, bool) {
-	if sess.repo == nil || sess.root == "" || abs == "" {
+	if sess.repo == nil || abs == "" {
 		return "", false
 	}
-	rel, ok := relWithin(sess.root, abs)
+	rel, ok := sess.relWithin(abs)
 	if !ok || rel == "" {
 		return "", false
 	}
@@ -551,7 +548,7 @@ func (sess *Session) timelineHeaderRow() {
 	filterOpen := ui.NewSignal(false)
 	fileName := func() string {
 		if p := sess.activeTabFile(); p != "" {
-			return filepath.Base(p)
+			return sess.machine.paths.Base(p)
 		}
 		return ""
 	}
@@ -790,19 +787,10 @@ func (sess *Session) timelineCommitRow(abs string, c git.FileLogEntry, listRow u
 	}, ui.PreviewCardOptions{Placement: ui.Placement{Side: ui.SideRight, Align: s.Start}})
 }
 
-func (sess *Session) diffPathFor(abs string) string {
-	if sess.root != "" {
-		if rel, ok := relWithin(sess.root, abs); ok && rel != "" {
-			return rel
-		}
-	}
-	return abs
-}
-
 func (sess *Session) openLocalHistoryDiff(abs string, e localhistory.Entry, preview bool) {
 	sess.openDiff(diffSpec{
 		kind:       diffLocalHistory,
-		path:       sess.diffPathFor(abs),
+		path:       sess.rel(abs),
 		entryID:    e.ID,
 		entryLabel: localSideTag(e, time.Now()),
 	}, preview)
@@ -812,7 +800,7 @@ func (sess *Session) openLocalPairDiff(abs string, older, newer localhistory.Ent
 	now := time.Now()
 	sess.openDiff(diffSpec{
 		kind:       diffLocalHistory,
-		path:       sess.diffPathFor(abs),
+		path:       sess.rel(abs),
 		entryID:    older.ID,
 		entryLabel: localSideTag(older, now),
 		newEntryID: newer.ID,
@@ -838,14 +826,14 @@ func (sess *Session) openTimelineCommitDiff(abs string, c git.FileLogEntry, prev
 func (sess *Session) openCommitWorktreeDiff(abs string, c git.FileLogEntry, preview bool) {
 	sess.openDiff(diffSpec{
 		kind: diffCommitWorktree,
-		path: sess.diffPathFor(abs),
+		path: sess.rel(abs),
 		orig: c.Path,
 		rev:  c.OID,
 	}, preview)
 }
 
 func (sess *Session) deleteLocalEntry(abs string, e localhistory.Entry) {
-	hist := sess.win.app.history
+	hist := sess.machine.history
 	go func() {
 		if err := hist.DeleteEntry(abs, e.ID); err != nil {
 			sess.win.native.Update(func() {
@@ -858,7 +846,7 @@ func (sess *Session) deleteLocalEntry(abs string, e localhistory.Entry) {
 // restoreFromDiff restores the left historical version of a Timeline diff
 // into the current file.
 func (sess *Session) restoreFromDiff(d *diffTab) {
-	specAbs := d.spec.abs(sess.root)
+	specAbs := d.spec.abs(sess)
 	targetAbs := specAbs
 	if d.doc != nil {
 		if p := d.doc.Path().Peek(); p != "" {
@@ -870,7 +858,7 @@ func (sess *Session) restoreFromDiff(d *diffTab) {
 		label := cmp.Or(d.spec.entryLabel, "local history")
 		id := d.spec.entryID
 		sess.restoreBytes(targetAbs, label, func(context.Context) ([]byte, fs.FileMode, error) {
-			data, e, err := sess.win.app.history.Read(specAbs, id)
+			data, e, err := sess.machine.history.Read(specAbs, id)
 			return data, e.Mode, err
 		})
 	case diffCommitWorktree:
@@ -882,7 +870,7 @@ func (sess *Session) restoreFromDiff(d *diffTab) {
 func (sess *Session) restoreLocalEntry(abs string, e localhistory.Entry) {
 	label := localSideTag(e, time.Now())
 	sess.restoreBytes(abs, label, func(context.Context) ([]byte, fs.FileMode, error) {
-		data, entry, err := sess.win.app.history.Read(abs, e.ID)
+		data, entry, err := sess.machine.history.Read(abs, e.ID)
 		return data, entry.Mode, err
 	})
 }
@@ -915,17 +903,154 @@ func (sess *Session) restoreCommitContent(abs, label, rev, gitPath string) {
 	})
 }
 
-// restoreBytes loads a historical snapshot's bytes, confirms with the user,
-// replaces the shared Document's text in one undoable edit, and saves with
-// conflict detection (or recreates a deleted file if its parent folder exists).
+// fileVersion is a historical version of a file as read.
+type fileVersion struct {
+	data []byte
+	mode fs.FileMode // permission bits, zero when not known
+	err  error
+}
+
+// restoreBytes restores the file at abs to the version load reads. The
+// version and the file's document are read at once, as one wait for a
+// machine far away.
 func (sess *Session) restoreBytes(abs, label string, load func(context.Context) ([]byte, fs.FileMode, error)) {
 	if sess.removed.Peek() {
 		return
 	}
-	name := filepath.Base(abs)
-	w := sess.win
+	loaded := make(chan fileVersion, 1)
 	go func() {
-		raw, mode, err := load(sess.ctx)
+		data, mode, err := load(sess.ctx)
+		loaded <- fileVersion{data, mode, err}
+	}()
+	sess.machine.whenRestored(func() {
+		if sess.ctx.Err() != nil {
+			return
+		}
+		sess.machine.docs.Open(abs, func(doc *document.Document, err error) {
+			go func() {
+				v := <-loaded
+				sess.win.native.Update(func() { sess.restoreVersion(abs, label, v, doc, err) })
+			}()
+		})
+	})
+}
+
+// restoreVersion confirms with the user, replaces the text of the file's
+// document, doc, by the version's in one undoable edit, and saves with
+// conflict detection (or recreates a deleted file if its parent folder
+// exists). openErr is why there is no document; restoreVersion lets go of
+// the one there is.
+func (sess *Session) restoreVersion(abs, label string, v fileVersion, doc *document.Document, openErr error) {
+	w := sess.win
+	name := sess.machine.paths.Base(abs)
+	release := func() {
+		if doc != nil {
+			doc.Release()
+		}
+	}
+	fail := func(err error) {
+		release()
+		w.showError("Can't restore “"+name+"”", err)
+	}
+	if sess.ctx.Err() != nil {
+		release()
+		return
+	}
+	if v.err != nil {
+		fail(v.err)
+		return
+	}
+	snapFmt, snapText := document.Decode(name, v.data)
+	if snapFmt.Kind != document.Text || snapFmt.ReadOnly != "" {
+		fail(errors.New("only lossless text files can be restored"))
+		return
+	}
+	if errors.Is(openErr, fs.ErrNotExist) {
+		sess.confirmRecreate(abs, label, v)
+		return
+	}
+	if openErr != nil {
+		fail(openErr)
+		return
+	}
+	if doc.Removed().Peek() || doc.Format().Peek().ReadOnly != "" {
+		fail(errors.New("the file is read-only or its worktree was removed"))
+		return
+	}
+	origFmt := doc.Format().Peek()
+	if origFmt.Encoding != snapFmt.Encoding {
+		fail(fmt.Errorf("encoding differs (%s vs %s); copy changes from the diff instead", snapFmt.Encoding, origFmt.Encoding))
+		return
+	}
+	origPath := doc.Path().Peek()
+	origVer := doc.Buffer().Version()
+	detail := "This replaces the file and saves immediately. You can undo this in the editor."
+	if doc.Dirty().Peek() {
+		detail += "\n\nUnsaved changes will be replaced."
+	}
+	go func() {
+		res, err := mygo.Dialog.Message(mygo.MessageOptions{
+			Parent: w.native, Type: mygo.MessageWarning,
+			Message:      fmt.Sprintf("Restore “%s” to %s?", name, label),
+			Detail:       detail,
+			Buttons:      []string{"Restore", "Cancel"},
+			CancelButton: 1,
+		})
+		w.native.Update(func() {
+			if err != nil || res.Button != 0 || sess.ctx.Err() != nil || doc.Removed().Peek() {
+				release()
+				return
+			}
+			if doc.Path().Peek() != origPath || doc.Format().Peek() != origFmt || doc.Buffer().Version() != origVer {
+				fail(errors.New("the file changed while waiting for confirmation; try again"))
+				return
+			}
+			defer release()
+			// Ensure an editable tab holds the document so Undo stays
+			// available after the save finishes.
+			if w.app.tabsOf(doc) == 0 {
+				doc.Retain()
+				sess.addDocTab(doc, openOptions{})
+			}
+			replaceText(doc.Buffer(), snapText)
+			doc.Touch()
+			w.saveRestore(doc, nil)
+		})
+	}()
+}
+
+// confirmRecreate restores a version of a file that no longer exists on
+// disk (for example via Find Entry to Restore), without creating missing
+// parent directories.
+func (sess *Session) confirmRecreate(abs, label string, v fileVersion) {
+	w, m := sess.win, sess.machine
+	name := m.paths.Base(abs)
+	detail := "This recreates the file at " + m.abbreviateHome(abs) + "."
+	perm := v.mode.Perm()
+	if perm == 0 {
+		perm = 0o600
+	}
+	go func() {
+		res, err := mygo.Dialog.Message(mygo.MessageOptions{
+			Parent: w.native, Type: mygo.MessageQuestion,
+			Message:      fmt.Sprintf("Restore deleted file “%s” to %s?", name, label),
+			Detail:       detail,
+			Buttons:      []string{"Restore", "Cancel"},
+			CancelButton: 1,
+		})
+		if err != nil || res.Button != 0 {
+			return
+		}
+		// Checked against a file that isn't there: one that appeared
+		// meanwhile stays as it is.
+		written, err := m.WriteFile(sess.ctx, host.Write{Path: abs, Data: v.data, Check: true, Mode: perm})
+		var conflict *host.ConflictError
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			err = errors.New("its folder no longer exists")
+		case errors.As(err, &conflict):
+			err = errors.New("a file of that name exists again")
+		}
 		w.native.Update(func() {
 			if sess.ctx.Err() != nil {
 				return
@@ -934,138 +1059,13 @@ func (sess *Session) restoreBytes(abs, label string, load func(context.Context) 
 				w.showError("Can't restore “"+name+"”", err)
 				return
 			}
-			snapFmt, snapText := document.Decode(name, raw)
-			if snapFmt.Kind != document.Text || snapFmt.ReadOnly != "" {
-				w.showError("Can't restore “"+name+"”", errors.New("only lossless text files can be restored"))
-				return
-			}
-			w.app.whenRestored(func() {
-				if sess.ctx.Err() != nil {
-					return
-				}
-				w.app.docs.Open(abs, func(doc *document.Document, err error) {
-					if sess.ctx.Err() != nil {
-						if doc != nil {
-							doc.Release()
-						}
-						return
-					}
-					if errors.Is(err, fs.ErrNotExist) {
-						sess.confirmRecreate(abs, label, raw, mode)
-						return
-					}
-					if err != nil {
-						w.showError("Can't restore “"+name+"”", err)
-						return
-					}
-					if doc.Removed().Peek() || doc.Format().Peek().ReadOnly != "" {
-						doc.Release()
-						w.showError("Can't restore “"+name+"”", errors.New("the file is read-only or its worktree was removed"))
-						return
-					}
-					origFmt := doc.Format().Peek()
-					if origFmt.Encoding != snapFmt.Encoding {
-						doc.Release()
-						w.showError("Can't restore “"+name+"”",
-							fmt.Errorf("encoding differs (%s vs %s); copy changes from the diff instead", snapFmt.Encoding, origFmt.Encoding))
-						return
-					}
-					origPath := doc.Path().Peek()
-					origVer := doc.Buffer().Version()
-					detail := "This replaces the file and saves immediately. You can undo this in the editor."
-					if doc.Dirty().Peek() {
-						detail += "\n\nUnsaved changes will be replaced."
-					}
-					go func() {
-						res, derr := mygo.Dialog.Message(mygo.MessageOptions{
-							Parent: w.native, Type: mygo.MessageWarning,
-							Message:      fmt.Sprintf("Restore “%s” to %s?", name, label),
-							Detail:       detail,
-							Buttons:      []string{"Restore", "Cancel"},
-							CancelButton: 1,
-						})
-						w.native.Update(func() {
-							defer doc.Release()
-							if derr != nil || res.Button != 0 || sess.ctx.Err() != nil || doc.Removed().Peek() {
-								return
-							}
-							if doc.Path().Peek() != origPath || doc.Format().Peek() != origFmt || doc.Buffer().Version() != origVer {
-								w.showError("Can't restore “"+name+"”", errors.New("the file changed while waiting for confirmation; try again"))
-								return
-							}
-							// Ensure an editable tab holds the document so Undo stays
-							// available after the save finishes.
-							if w.app.tabsOf(doc) == 0 {
-								doc.Retain()
-								sess.addDocTab(doc, openOptions{})
-							}
-							replaceText(doc.Buffer(), snapText)
-							doc.Touch()
-							w.saveRestore(doc, nil)
-						})
-					}()
-				})
+			m.history.Record(localhistory.Record{
+				Path:   written.Path,
+				Source: localhistory.SourceRestore,
+				After:  v.data,
+				Mode:   written.Mode,
+				Time:   time.Now().UTC(),
 			})
-		})
-	}()
-}
-
-// confirmRecreate restores a snapshot for a file that no longer exists on
-// disk (for example via Find Entry to Restore), without creating missing
-// parent directories.
-func (sess *Session) confirmRecreate(abs, label string, raw []byte, mode fs.FileMode) {
-	w := sess.win
-	name := filepath.Base(abs)
-	perm := mode.Perm()
-	if perm == 0 {
-		perm = 0o600
-	}
-	go func() {
-		res, err := mygo.Dialog.Message(mygo.MessageOptions{
-			Parent: w.native, Type: mygo.MessageQuestion,
-			Message:      fmt.Sprintf("Restore deleted file “%s” to %s?", name, label),
-			Detail:       "This recreates the file at " + abbreviateHome(abs) + ".",
-			Buttons:      []string{"Restore", "Cancel"},
-			CancelButton: 1,
-		})
-		if err != nil || res.Button != 0 {
-			return
-		}
-		if fi, serr := os.Stat(filepath.Dir(abs)); serr != nil || !fi.IsDir() {
-			w.native.Update(func() {
-				w.showError("Can't restore “"+name+"”", errors.New("its folder no longer exists"))
-			})
-			return
-		}
-		f, werr := os.OpenFile(abs, os.O_WRONLY|os.O_CREATE|os.O_EXCL, perm)
-		if werr == nil {
-			if _, werr = f.Write(raw); werr == nil {
-				werr = f.Sync()
-			}
-			if cerr := f.Close(); werr == nil {
-				werr = cerr
-			}
-			if werr != nil {
-				_ = os.Remove(abs)
-			}
-		}
-		w.native.Update(func() {
-			if sess.ctx.Err() != nil {
-				return
-			}
-			if werr != nil {
-				w.showError("Can't restore “"+name+"”", werr)
-				return
-			}
-			if w.app.history != nil {
-				w.app.history.Record(localhistory.Record{
-					Path:   abs,
-					Source: localhistory.SourceRestore,
-					After:  raw,
-					Mode:   perm,
-					Time:   time.Now().UTC(),
-				})
-			}
 			sess.reloadHistoryDiffs(abs)
 			sess.openFile(abs, openOptions{focus: true})
 		})
@@ -1077,7 +1077,7 @@ func (sess *Session) confirmRecreate(abs, label string, raw []byte, mode fs.File
 func (sess *Session) reloadHistoryDiffs(abs string) {
 	sess.eachTab(func(t *Tab) {
 		if t.diff != nil && (t.diff.spec.kind == diffLocalHistory || t.diff.spec.kind == diffCommitWorktree) &&
-			t.diff.spec.onWorktree() && t.diff.doc == nil && t.diff.spec.abs(sess.root) == abs {
+			t.diff.spec.onWorktree() && t.diff.doc == nil && t.diff.spec.abs(sess) == abs {
 			sess.loadDiff(t.diff)
 		}
 	})
@@ -1088,10 +1088,7 @@ func (sess *Session) reloadHistoryDiffs(abs string) {
 // chooses an entry to compare/restore. Works even with a hidden sidebar or
 // in a projectless window.
 func (w *Window) pickLocalHistory() {
-	hist := w.app.history
-	if hist == nil {
-		return
-	}
+	m := w.machine
 	active := w.activeFile()
 	sess := w.session.Peek()
 	var files []localhistory.FileSummary
@@ -1108,22 +1105,19 @@ func (w *Window) pickLocalHistory() {
 				items := make([]quickItem, 0, len(list))
 				for _, f := range list {
 					p := f.Path
-					desc := abbreviateHome(filepath.Dir(p))
-					if sess.root != "" {
-						if rel, ok := relWithin(sess.root, p); ok && rel != "" {
-							if d := filepath.Dir(filepath.FromSlash(rel)); d != "." {
-								desc = d
-							} else {
-								desc = ""
-							}
+					desc := m.abbreviateHome(m.paths.Dir(p))
+					if rel, ok := sess.relWithin(p); ok && rel != "" {
+						desc = ""
+						if d := path.Dir(rel); d != "." {
+							desc = m.paths.FromSlash(d)
 						}
 					}
 					items = append(items, quickItem{
 						key:    p,
-						label:  filepath.Base(p),
+						label:  m.paths.Base(p),
 						desc:   desc,
 						detail: fmt.Sprintf("%d %s", f.Count, plural(f.Count, "entry", "entries")),
-						icon:   fileIcon(filepath.Base(p)),
+						icon:   fileIcon(m.paths.Base(p)),
 						accept: func() { w.pickLocalEntries(p) },
 					})
 				}
@@ -1134,7 +1128,7 @@ func (w *Window) pickLocalHistory() {
 				return
 			}
 			go func() {
-				list, _ := hist.Files()
+				list, _ := m.history.Files()
 				if active != "" {
 					if i := slices.IndexFunc(list, func(f localhistory.FileSummary) bool { return f.Path == active }); i > 0 {
 						f := list[i]
@@ -1151,12 +1145,11 @@ func (w *Window) pickLocalHistory() {
 }
 
 func (w *Window) pickLocalEntries(abs string) {
-	hist := w.app.history
 	sess := w.session.Peek()
 	var entries []localhistory.Entry
 	loaded := false
 	w.quick.pick(&quickMode{
-		placeholder: fmt.Sprintf("Select a local history entry for %s", filepath.Base(abs)),
+		placeholder: fmt.Sprintf("Select a local history entry for %s", w.machine.paths.Base(abs)),
 		icon:        icClock,
 		items: func(query string, done func([]quickItem)) {
 			build := func(list []localhistory.Entry) {
@@ -1183,7 +1176,7 @@ func (w *Window) pickLocalEntries(abs string) {
 				return
 			}
 			go func() {
-				list, _ := hist.Entries(abs)
+				list, _ := sess.machine.history.Entries(abs)
 				w.native.Update(func() {
 					entries, loaded = list, true
 					build(entries)
@@ -1202,23 +1195,24 @@ func (w *Window) pickActiveFileHistory() {
 		return
 	}
 	sess := w.session.Peek()
-	hist := w.app.history
+	name := w.machine.paths.Base(abs)
 	rel, hasGit := sess.timelineGitPath(abs)
 	head := ""
 	if st := sess.status.Peek(); st != nil {
 		head = st.Branch.OID
 	}
-	var cached []timelineRow
-	loaded := false
+	var rows []timelineRow
+	var list func() // lists the latest query's rows
+	loaded, reading := false, false
 	ctx, cancel := context.WithCancel(sess.ctx)
 	w.quick.pick(&quickMode{
-		placeholder: fmt.Sprintf("History of %s", filepath.Base(abs)),
+		placeholder: "History of " + name,
 		icon:        icClock,
 		leave:       func(bool) { cancel() },
 		items: func(query string, done func([]quickItem)) {
-			build := func(rows []timelineRow) {
+			list = func() {
 				if len(rows) == 0 {
-					done([]quickItem{{key: "none", label: "No history yet for " + filepath.Base(abs)}})
+					done([]quickItem{{key: "none", label: "No history yet for " + name}})
 					return
 				}
 				now := time.Now()
@@ -1250,25 +1244,26 @@ func (w *Window) pickActiveFileHistory() {
 				done(rankItems(query, items))
 			}
 			if loaded {
-				build(cached)
+				list()
 				return
 			}
+			if reading {
+				return // the read under way lists them
+			}
+			reading = true
 			go func() {
-				var loc []localhistory.Entry
-				if hist != nil {
-					loc, _ = hist.Entries(abs)
-				}
+				loc, _ := sess.machine.history.Entries(abs)
 				var com []git.FileLogEntry
 				if hasGit && head != "" {
 					com, _, _ = sess.repo.FileLog(ctx, head, rel, timelinePage)
 				}
-				rows := mergeTimelineRows(abs, loc, com, false, false, true, true)
+				merged := mergeTimelineRows(abs, loc, com, false, false, true, true)
 				w.native.Update(func() {
 					if ctx.Err() != nil {
 						return
 					}
-					cached, loaded = rows, true
-					build(cached)
+					rows, loaded = merged, true
+					list()
 				})
 			}()
 		},
@@ -1276,10 +1271,7 @@ func (w *Window) pickActiveFileHistory() {
 }
 
 func (w *Window) deleteAllLocalHistory() {
-	hist := w.app.history
-	if hist == nil {
-		return
-	}
+	machines := w.app.machines()
 	go func() {
 		res, err := mygo.Dialog.Message(mygo.MessageOptions{
 			Parent: w.native, Type: mygo.MessageWarning,
@@ -1292,7 +1284,11 @@ func (w *Window) deleteAllLocalHistory() {
 		if err != nil || res.Button != 0 {
 			return
 		}
-		if err := hist.Clear(); err != nil {
+		var errs []error
+		for _, m := range machines {
+			errs = append(errs, m.history.Clear())
+		}
+		if err := errors.Join(errs...); err != nil {
 			w.native.Update(func() {
 				w.showError("Can't delete local history", err)
 			})

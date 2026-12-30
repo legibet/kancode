@@ -1,11 +1,10 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
-	"log"
-	"os"
 	"path/filepath"
 	"slices"
 
@@ -13,11 +12,12 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/document"
+	"github.com/legibet/kancode/internal/host"
 )
 
-// The app has one registry of documents, so that a file has one document
-// whatever window shows it. Its results come back on the main thread and
-// wake every window, as any may show the document.
+// Each machine has one registry of documents, so that a file has one
+// document whatever window shows it. Its results come back on the main
+// thread and wake every window, as any may show the document.
 
 // post runs fn on the main thread, later, and redraws the windows.
 func (a *App) post(fn func()) {
@@ -29,64 +29,47 @@ func (a *App) post(fn func()) {
 	})
 }
 
-// restoreBackups brings back the documents with unsaved changes the app
-// had when it last quit or crashed, for the sessions of their files to
-// show, then runs what waited for them.
-func (a *App) restoreBackups() {
-	a.docs.Restore(func(docs []*document.Document, err error) {
-		if err != nil {
-			log.Printf("restore backups: %v", err)
-		}
-		a.unclaimed = docs
-		a.restored = true
-		for _, fn := range a.afterRestore {
-			fn()
-		}
-		a.afterRestore = nil
-	})
-}
-
-// whenRestored runs fn once the backups are back, as documents may only
-// open then.
-func (a *App) whenRestored(fn func()) {
-	if a.restored {
-		fn()
-		return
-	}
-	a.afterRestore = append(a.afterRestore, fn)
-}
-
 // showUnclaimed opens in tabs the unclaimed documents of the session's
 // files, and untitled ones in the first session that asks.
 func (sess *Session) showUnclaimed() {
-	sess.win.app.whenRestored(func() {
+	sess.machine.whenRestored(func() {
 		if sess.ctx.Err() == nil {
-			sess.claim(func(path string) bool { return path == "" || within(sess.root, path) })
+			sess.claim(func(path string) bool {
+				_, ok := sess.relWithin(path)
+				return path == "" || ok
+			})
 		}
 	})
 }
 
-// showLeftUnclaimed opens in the window used last, as a file no open
-// project holds, the unclaimed documents no session is to show, once the
-// app has started: their projects or tabs did not come back, and nothing
-// else would tell of their unsaved changes.
+// showLeftUnclaimed opens, as files no open project holds, the unclaimed
+// documents no session is to show, once the app has started: their
+// projects or tabs did not come back, and nothing else would tell of
+// their unsaved changes. Those of each machine go to the window used
+// last, or when it is another machine's, to one of theirs.
 func (a *App) showLeftUnclaimed() {
-	a.whenRestored(func() {
-		if a.focused == nil {
-			return
-		}
-		a.focused.session.Peek().claim(func(path string) bool {
-			return !slices.ContainsFunc(a.windows, func(w *Window) bool { return w.willRestore(path) })
+	for _, m := range a.machines() {
+		m.whenRestored(func() {
+			windows, w := m.windows(), a.focused
+			if len(windows) == 0 {
+				return
+			}
+			if w == nil || w.machine != m {
+				w = windows[len(windows)-1]
+			}
+			w.session.Peek().claim(func(path string) bool {
+				return !slices.ContainsFunc(windows, func(w *Window) bool { return w.willRestore(path) })
+			})
 		})
-	})
+	}
 }
 
-// claim opens in tabs the unclaimed documents whose path, "" for an
-// untitled one, mine accepts.
+// claim opens in tabs the machine's unclaimed documents whose path, ""
+// for an untitled one, mine accepts.
 func (sess *Session) claim(mine func(path string) bool) {
-	a := sess.win.app
-	rest := a.unclaimed[:0]
-	for _, doc := range a.unclaimed {
+	m := sess.machine
+	rest := m.unclaimed[:0]
+	for _, doc := range m.unclaimed {
 		if !doc.Dirty().Peek() {
 			// Saved or reverted meanwhile, in a window of a folder
 			// holding the file, and maybe closed since.
@@ -99,7 +82,7 @@ func (sess *Session) claim(mine func(path string) bool) {
 		doc.Retain()
 		sess.addDocTab(doc, openOptions{})
 	}
-	a.unclaimed = rest
+	m.unclaimed = rest
 }
 
 // openFile shows path in a tab: the group's tab of it if there is one,
@@ -120,11 +103,12 @@ func (sess *Session) openFile(path string, opts openOptions) {
 		return
 	}
 	opts.group = g
-	sess.win.app.whenRestored(func() {
-		sess.win.app.docs.Open(path, func(doc *document.Document, err error) {
+	m := sess.machine
+	m.whenRestored(func() {
+		m.docs.Open(path, func(doc *document.Document, err error) {
 			if err != nil {
 				if !errors.Is(err, fs.ErrNotExist) {
-					sess.win.showError("Can't open "+filepath.Base(path), err)
+					sess.win.showError("Can't open "+m.paths.Base(path), err)
 				}
 				return
 			}
@@ -198,6 +182,7 @@ func (sess *Session) textTab(doc *document.Document, preview bool) *Tab {
 // untitled one's.
 func docTitle(doc *document.Document) string {
 	if p := doc.Path().Get(); p != "" {
+		// Of any machine's path: on Windows, filepath takes slashes too.
 		return filepath.Base(p)
 	}
 	return doc.Name()
@@ -219,19 +204,27 @@ func (a *App) tabsOf(doc *document.Document) int {
 }
 
 // wrote follows a document's file taking its text, as it is saved, or
-// its text taking the file's: keybindings.json takes effect so.
+// its text taking the file's: keybindings.json and settings.json, files
+// of this computer, take effect so.
 func (a *App) wrote(doc *document.Document) {
-	switch doc.Path().Peek() {
-	case canonical(keybindingsFile()):
-		a.reloadKeymap()
-	case canonical(settingsFile()):
-		a.reloadSettings()
+	if !slices.Contains(a.local.docs.Documents(), doc) {
+		return
 	}
-}
-
-func canonical(path string) string {
-	p, _ := document.Canonical(path)
-	return p
+	path := doc.Path().Peek()
+	go func() {
+		// Either may be a symlink, as into a repository of dotfiles, while
+		// a document's path is that of the file itself.
+		is := func(file string) bool {
+			info, err := a.local.Stat(context.Background(), file)
+			return err == nil && info.Path == path
+		}
+		switch {
+		case is(keybindingsFile()):
+			a.post(a.reloadKeymap)
+		case is(settingsFile()):
+			a.post(a.reloadSettings)
+		}
+	}()
 }
 
 // save writes doc, then runs then if it saved. A file changed on disk
@@ -248,24 +241,33 @@ func (w *Window) saveRestore(doc *document.Document, then func()) {
 
 func (w *Window) saveWithSource(doc *document.Document, source document.SaveSource, then func()) {
 	doc.SaveWithSource(source, func(err error) {
-		var conflict *document.ConflictError
-		switch {
-		case err == nil:
-			w.app.wrote(doc)
-			if then != nil {
-				then()
-			}
-		case errors.As(err, &conflict):
-			w.resolveConflict(doc, source, then)
-		case errors.Is(err, document.ErrReadOnly):
-			// Nothing to write, as nothing edits it; VS Code says nothing
-			// either.
-		case errors.Is(err, document.ErrUntitled), errors.Is(err, document.ErrRemoved):
-			w.saveAs(doc, then)
-		default:
-			w.showError("Can't save "+ui.Untrack(func() string { return docTitle(doc) }), err)
+		if err != nil {
+			w.saveFailed(doc, source, err, then)
+			return
+		}
+		w.app.wrote(doc)
+		if then != nil {
+			then()
 		}
 	})
+}
+
+// saveFailed follows a save of doc that failed with err: it asks where to
+// save doc, or what to do about a conflict, and runs then if that saved
+// it; any other failure it tells.
+func (w *Window) saveFailed(doc *document.Document, source document.SaveSource, err error, then func()) {
+	var conflict *host.ConflictError
+	switch {
+	case errors.As(err, &conflict):
+		w.resolveConflict(doc, source, then)
+	case errors.Is(err, document.ErrReadOnly):
+		// Nothing to write, as nothing edits it; VS Code says nothing
+		// either.
+	case errors.Is(err, document.ErrUntitled), errors.Is(err, document.ErrRemoved):
+		w.saveAs(doc, then)
+	default:
+		w.showError("Can't save "+ui.Untrack(func() string { return docTitle(doc) }), err)
+	}
 }
 
 // resolveConflict offers to overwrite the file changed on disk, or to
@@ -304,27 +306,24 @@ func (w *Window) resolveConflict(doc *document.Document, source document.SaveSou
 
 // saveAs asks where to save doc and saves it there.
 func (w *Window) saveAs(doc *document.Document, then func()) {
-	dir := w.session.Peek().root
+	m, dir := w.machine, w.session.Peek().root
 	if p := doc.Path().Peek(); p != "" {
-		dir = filepath.Dir(p)
-	}
-	// A removed worktree's directory is gone: the dialog picks one.
-	if _, err := os.Stat(dir); err != nil {
-		dir = ""
+		dir = m.paths.Dir(p)
 	}
 	name := ui.Untrack(func() string { return docTitle(doc) })
 	go func() {
-		// Every file, which Windows' dialog would otherwise leave its type
-		// box empty for.
-		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: w.native, DefaultPath: filepath.Join(dir, name),
-			Filters: []mygo.FileFilter{{Name: "All Files", Extensions: []string{"*"}}}})
-		if err != nil || path == "" {
+		path, err := m.chooseSavePath(w.native, dir, name)
+		if err != nil {
+			w.showError("Can't save "+name, err)
+			return
+		}
+		if path == "" {
 			return
 		}
 		w.native.Update(func() {
 			doc.SaveAs(path, func(to *document.Document, err error) {
 				if err != nil {
-					w.showError("Can't save "+filepath.Base(path), err)
+					w.showError("Can't save "+m.paths.Base(path), err)
 					return
 				}
 				// The document moved to the file, or the file was open as
@@ -340,6 +339,25 @@ func (w *Window) saveAs(doc *document.Document, then func()) {
 			})
 		})
 	}()
+}
+
+// chooseSavePath asks, over the window parent, where on the machine to
+// save a file, starting at name in dir, and returns "" when canceled. It
+// waits for the answer: not on the main thread. The system's panel only
+// reaches this computer's files; on another machine nothing chooses a
+// place yet, which fails with errors.ErrUnsupported.
+func (m *machine) chooseSavePath(parent *mygo.Window, dir, name string) (string, error) {
+	if !m.local {
+		return "", fmt.Errorf("choose where to save on another machine: %w", errors.ErrUnsupported)
+	}
+	// A removed worktree's directory is gone: the panel picks one.
+	if _, err := m.Stat(context.Background(), dir); err != nil {
+		dir = ""
+	}
+	// Every file, which Windows' dialog would otherwise leave its type box
+	// empty for.
+	return mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: parent, DefaultPath: filepath.Join(dir, name),
+		Filters: []mygo.FileFilter{{Name: "All Files", Extensions: []string{"*"}}}})
 }
 
 // showError tells the user an operation failed.
@@ -364,9 +382,9 @@ func init() {
 			run: func(w *Window) {
 				// Restored untitled documents take their names first.
 				sess := w.session.Peek()
-				w.app.whenRestored(func() {
+				sess.machine.whenRestored(func() {
 					if sess.ctx.Err() == nil {
-						sess.addDocTab(w.app.docs.NewUntitled(), openOptions{focus: true})
+						sess.addDocTab(sess.machine.docs.NewUntitled(), openOptions{focus: true})
 					}
 				})
 			}},
@@ -385,7 +403,7 @@ func init() {
 		&command{id: "workbench.action.files.saveAll", category: "File", title: "Save All",
 			run: func(w *Window) {
 				dirty := slices.DeleteFunc(w.shownDocs(), func(d *document.Document) bool { return !d.Dirty().Peek() })
-				w.saveThen(dirty, 0, func() {})
+				w.saveThen(dirty, func() {})
 			}},
 		// VS Code binds ⌥⌘S to this ID of Save All.
 		&command{id: "saveAll", category: "File", title: "Save All", hidden: true,

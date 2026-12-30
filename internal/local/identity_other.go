@@ -1,6 +1,6 @@
 //go:build !darwin
 
-package document
+package local
 
 import "path/filepath"
 

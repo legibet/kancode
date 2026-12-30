@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"path/filepath"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -135,15 +134,15 @@ func (sess *Session) branchItem() {
 // tab's title, the file's name, doesn't: among files of one name, or with
 // the tree out of sight. A click shows the file in the Explorer, or in
 // the system's file manager when it is out of the worktree, where the
-// tree has no row for it.
+// tree has no row for it, if the file is this computer's.
 func (sess *Session) fileItem() {
 	w := sess.win
-	inTree := func() bool { _, ok := relWithin(sess.root, sess.activeTabFile()); return ok }
+	inTree := func() bool { _, ok := sess.relWithin(sess.activeTabFile()); return ok }
 	// The path shown, split before the separator its name follows.
 	parts := func() (folders, name string) {
 		path := sess.displayPath(sess.activeTabFile())
-		// A worktree's paths have slashes, others the system's separator.
-		i := max(strings.LastIndexAny(path, "/"+string(filepath.Separator)), 0)
+		// A worktree's paths have slashes, others the machine's separator.
+		i := max(strings.LastIndexAny(path, "/"+sess.machine.paths.Separator()), 0)
 		return path[:i], path[i:]
 	}
 	ui.Show(func() bool { return sess.activeTabFile() != "" }, func() {
@@ -154,16 +153,19 @@ func (sess *Session) fileItem() {
 			Label(func() string { return "File " + sess.displayPath(sess.activeTabFile()) }).
 			Tooltip(func() string {
 				path := sess.displayPath(sess.activeTabFile())
-				if inTree() {
+				switch {
+				case inTree():
 					return path + " · Reveal in Explorer View"
+				case sess.machine.local:
+					return path + " · " + revealInOS
 				}
-				return path + " · " + revealInOS
+				return path
 			}).
 			OnClick(func() {
 				if ui.Untrack(inTree) {
 					w.runCommand("workbench.files.action.showActiveFileInExplorer")
 				} else {
-					w.reveal(w.activeFile())
+					w.runCommand("workbench.action.files.revealActiveFileInWindows")
 				}
 			}).Children(func() {
 			ui.Icon(icFile).Style(s.Width(12), s.Height(12), s.NoShrink(true))

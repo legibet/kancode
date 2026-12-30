@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -17,13 +18,18 @@ import (
 type PDF struct {
 	win  *mygo.Window
 	path string
-	view *mygo.WebView // nil until the tab first shows
+	// fetch brings the file from another machine, nil for one of this
+	// computer; file is where the web view reads it, set by ready.
+	fetch func() (string, error)
+	file  string
+	view  *mygo.WebView // nil until the tab first shows
 	// failed tells why the page can't show the PDF, "" while it can; set on the
 	// main thread. noView tells why there is no web view at all.
 	failed *ui.Signal[string]
 	noView string
 	// rules are the content rules keeping the page offline, which ready
-	// tells have compiled; loaded that the file was asked for.
+	// tells have compiled, and the file is here; loaded that the web view
+	// was asked for it.
 	rules  *mygo.ContentRules
 	ready  *ui.Signal[bool]
 	loaded bool
@@ -34,8 +40,13 @@ type PDF struct {
 // native UI. Its web view is made as View first shows, and loads the
 // file once laid out: the page is untrusted and reaches no network;
 // links in the document open in the browser.
-func NewPDF(win *mygo.Window, path string) *PDF {
-	return &PDF{win: win, path: path, failed: ui.NewSignal(""), ready: ui.NewSignal(false)}
+//
+// A web view reads files of this computer only. For a file of another
+// machine, fetch copies it here and returns the copy's path; it is called
+// once, on a goroutine. It is nil for a file of this computer, which also
+// opens in the system's PDF app.
+func NewPDF(win *mygo.Window, path string, fetch func() (string, error)) *PDF {
+	return &PDF{win: win, path: path, fetch: fetch, failed: ui.NewSignal(""), ready: ui.NewSignal(false)}
 }
 
 // open makes the web view.
@@ -73,9 +84,19 @@ func (p *PDF) open() error {
 	// The rules compile once, off the main thread; the file loads after
 	// them (View), so that nothing it asks for reaches the network.
 	go func() {
+		file, err := p.path, error(nil)
+		var fetching sync.WaitGroup
+		if p.fetch != nil {
+			fetching.Go(func() { file, err = p.fetch() })
+		}
 		rules := offlineRules()
+		fetching.Wait()
 		mygo.RunOnMain(func() {
-			p.rules = rules
+			if err != nil {
+				p.failed.Set("Can't open this PDF: " + err.Error())
+				return
+			}
+			p.rules, p.file = rules, file
 			p.ready.Set(true)
 		})
 	}()
@@ -90,11 +111,12 @@ func (p *PDF) Close() {
 	}
 }
 
-// OpenInDefaultApp opens the PDF in the system's PDF app.
+// OpenInDefaultApp opens the PDF, a file of this computer, in the
+// system's PDF app.
 func (p *PDF) OpenInDefaultApp() { _ = mygo.Shell.OpenPath(p.path) }
 
-// View shows the PDF, with a bar that opens it in the system's PDF app:
-// put it in the tab's content while the tab shows.
+// View shows the PDF, with a bar that opens a file of this computer in
+// the system's PDF app: put it in the tab's content while the tab shows.
 func (p *PDF) View() ui.Element {
 	if p.view == nil && p.noView == "" && !p.closed {
 		if err := p.open(); err != nil {
@@ -106,6 +128,9 @@ func (p *PDF) View() ui.Element {
 		ui.Row().Style(s.Width(s.Fill), s.Height(36), s.Padding(0, 8, 0, 12), s.Gap(8), s.Align(s.Center),
 			s.BorderWidth(0, 0, 1, 0), s.BorderColor(s.Palette.Border)).Children(func() {
 			ui.Text(filepath.Base(p.path)).Style(s.Grow(1), s.Shrink(1), s.FontSize(12), s.TextColor(s.Palette.TextMuted), s.SingleLine(true))
+			if p.fetch != nil {
+				return
+			}
 			ui.ButtonBase().Label("Open in Default App").OnClick(p.OpenInDefaultApp).
 				Style(s.Height(26), s.Padding(0, 9), s.Gap(6), s.Radius(6), s.FontSize(12), s.TextColor(s.Palette.TextMuted),
 					s.Hover(s.Background(s.Palette.SurfaceHover), s.TextColor(s.Palette.Text)),
@@ -123,7 +148,9 @@ func (p *PDF) View() ui.Element {
 			if msg != "" {
 				ui.Column().Style(s.Grow(1), s.Align(s.Center), s.Justify(s.Center), s.Gap(12), s.Padding(24)).Children(func() {
 					ui.Text(msg).Style(s.FontSize(13), s.TextColor(s.Palette.TextMuted), s.TextAlign(s.Center))
-					ui.Button("Open in Default App").OnClick(p.OpenInDefaultApp)
+					if p.fetch == nil {
+						ui.Button("Open in Default App").OnClick(p.OpenInDefaultApp)
+					}
 				})
 				return
 			}
@@ -138,7 +165,7 @@ func (p *PDF) View() ui.Element {
 				p.loaded = true
 				page := p.view.Page()
 				page.SetContentRules(p.rules)
-				if err := page.LoadFile(p.path); err != nil {
+				if err := page.LoadFile(p.file); err != nil {
 					p.failed.Set("Can't open this PDF: " + err.Error())
 				}
 			})

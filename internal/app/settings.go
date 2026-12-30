@@ -46,12 +46,10 @@ func (a *App) reloadSettings() {
 	old := a.settings
 	a.settings, a.settingsStamp = set, stamp
 	if set.LocalHistoryEnabled != old.LocalHistoryEnabled {
-		if a.history != nil {
-			a.history.SetEnabled(set.LocalHistoryEnabled)
+		for _, m := range a.machines() {
+			m.history.SetEnabled(set.LocalHistoryEnabled)
 		}
-		if a.localHistoryEnabled != nil {
-			a.localHistoryEnabled.Set(set.LocalHistoryEnabled)
-		}
+		a.localHistoryEnabled.Set(set.LocalHistoryEnabled)
 	}
 	a.applyFonts()
 	a.applyViews(old)
@@ -185,7 +183,7 @@ func init() {
 		// settings.json predates a setting to find it.
 		&command{id: "workbench.action.openRawDefaultSettings", category: "Preferences", title: "Open Default Settings (JSON)",
 			run: func(w *Window) {
-				doc := w.app.docs.NewReadOnly("defaultSettings.json", defaultSettings,
+				doc := w.machine.docs.NewReadOnly("defaultSettings.json", defaultSettings,
 					"KanCode's default settings: copy one into settings.json to change it.")
 				w.session.Peek().addDocTab(doc, openOptions{focus: true})
 			}},

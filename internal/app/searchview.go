@@ -4,10 +4,11 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -17,14 +18,14 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/document"
-	"github.com/legibet/kancode/internal/fileindex"
+	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/search"
 )
 
 // The Search view of a session: a query and its options, a replacement
 // and file patterns, searched as they are typed in the worktree's files
-// (open documents in their buffers), with the matches listed under their
-// files. Replacing edits the documents and saves them through the usual
+// on its machine, and in the text of the open documents here, with the
+// matches listed under their files. Replacing edits the documents and saves them through the usual
 // flow, as VS Code's Replace does.
 
 // searchDelay is how long typing pauses before the view searches.
@@ -42,9 +43,9 @@ func (p searchParams) matching() searchParams {
 	return p
 }
 
-func (p searchParams) compile() (*search.Matcher, error) {
-	return search.Compile(search.Query{Pattern: p.query, Regex: p.regex, CaseSensitive: p.caseSensitive,
-		WholeWord: p.wholeWord, Replace: p.replace})
+func (p searchParams) toQuery() search.Query {
+	return search.Query{Pattern: p.query, Regex: p.regex, CaseSensitive: p.caseSensitive,
+		WholeWord: p.wholeWord, Replace: p.replace}
 }
 
 // fileResult is a file's matches as the view shows them. It never
@@ -177,7 +178,7 @@ func (st *searchState) setReplacement(p searchParams) {
 	if st.matcher == nil {
 		return
 	}
-	m, err := p.compile()
+	m, err := search.Compile(p.toQuery())
 	if err != nil {
 		st.run()
 		return
@@ -222,36 +223,36 @@ func (st *searchState) run() {
 		st.running.Set(false)
 		return
 	}
-	m, err := p.compile()
-	if err != nil {
+	fail := func(problem searchProblem) {
 		st.results.Set(nil)
 		st.running.Set(false)
-		st.problem.Set(searchProblem{msg: "Invalid regular expression: " + strings.TrimPrefix(err.Error(), "error parsing regexp: "), inQuery: true})
+		st.problem.Set(problem)
+	}
+	query := p.toQuery()
+	m, err := search.Compile(query)
+	if err != nil {
+		fail(searchProblem{msg: "Invalid regular expression: " + strings.TrimPrefix(err.Error(), "error parsing regexp: "), inQuery: true})
+		return
+	}
+	opts := host.SearchOptions{Include: splitGlobs(p.include), Exclude: splitGlobs(p.exclude)}
+	filter, err := search.CompileFilter(opts.Include, opts.Exclude)
+	if err != nil {
+		fail(searchProblem{msg: "Invalid file pattern: " + strings.TrimPrefix(err.Error(), "error parsing regexp: ")})
 		return
 	}
 	st.matcher = m
 
 	sess := st.sess
-	overlay := sess.openTexts()
+	wt := sess.wt
+	texts := sess.openTexts()
+	maps.DeleteFunc(texts, func(rel string, _ editor.Snapshot) bool { return !filter.Match(rel) })
 	ctx, cancel := context.WithCancel(sess.ctx)
 	st.cancel = cancel
 	st.running.Set(true)
 	gen := st.gen
 	go func() {
-		snap := indexed(ctx, sess.files)
-		opts := search.Options{
-			Root: sess.root, Paths: snap.Paths,
-			Include: splitGlobs(p.include), Exclude: splitGlobs(p.exclude),
-			Overlay: func(rel string) (string, bool) {
-				text, ok := overlay[rel]
-				if !ok {
-					return "", false
-				}
-				return text.String(), true
-			},
-		}
 		var found []*fileResult
-		post := func(final bool, sum search.Summary, err error) {
+		post := func(then func()) {
 			files := slices.Clone(found)
 			slices.SortFunc(files, func(a, b *fileResult) int { return cmp.Compare(a.path, b.path) })
 			sess.win.native.Update(func() {
@@ -259,30 +260,108 @@ func (st *searchState) run() {
 					return
 				}
 				st.results.Set(files)
-				if !final {
-					return
-				}
-				st.cancel = nil
-				st.running.Set(false)
-				st.limitHit.Set(sum.LimitHit)
-				if err != nil {
-					st.problem.Set(searchProblem{msg: "Invalid file pattern: " + strings.TrimPrefix(err.Error(), "error parsing regexp: ")})
-				}
+				then()
 			})
 		}
 		posted := time.Now()
-		sum, err := m.Search(ctx, opts, func(fm search.FileMatches) {
+		limitHit, err := searchWorktree(ctx, wt, query, m, opts, texts, func(fm search.FileMatches) {
 			found = append(found, &fileResult{path: fm.Path, matches: fm.Matches})
 			if time.Since(posted) > 100*time.Millisecond {
 				posted = time.Now()
-				post(false, search.Summary{}, nil)
+				post(func() {})
 			}
 		})
 		if ctx.Err() != nil {
 			return // a newer search took over, or the window closed
 		}
-		post(true, sum, err)
+		post(func() {
+			st.cancel = nil
+			st.running.Set(false)
+			st.limitHit.Set(limitHit)
+			if err != nil {
+				st.problem.Set(searchProblem{msg: "The search failed: " + err.Error()})
+			}
+		})
 	}()
+}
+
+// searchWorktree searches the worktree wt for q, which m is compiled of:
+// the open documents of texts, by path relative to it, in their text
+// here, and at the same time the other files on its machine. Documents of
+// files the worktree doesn't list, as those Git ignores, are not
+// searched. emit gets the matches of each file, one call at a time, until
+// there are search.DefaultMaxResults in all, when limitHit is set.
+func searchWorktree(ctx context.Context, wt host.Worktree, q search.Query, m *search.Matcher, opts host.SearchOptions,
+	texts map[string]editor.Snapshot, emit func(search.FileMatches)) (limitHit bool, err error) {
+	work, stop := context.WithCancel(ctx)
+	defer stop()
+	var mu sync.Mutex // guards left and limitHit, and keeps emit to one call at a time
+	left := search.DefaultMaxResults
+	add := func(fm search.FileMatches) {
+		mu.Lock()
+		defer mu.Unlock()
+		if limitHit {
+			return
+		}
+		if len(fm.Matches) >= left {
+			fm.Matches = fm.Matches[:left]
+			limitHit = true
+			stop()
+		}
+		left -= len(fm.Matches)
+		emit(fm)
+	}
+
+	// The machine skips the files of all the documents, listed or not, so
+	// that it need not wait for the list to come here.
+	opts.Skip = slices.Sorted(maps.Keys(texts))
+	var here sync.WaitGroup
+	here.Go(func() {
+		if len(opts.Skip) == 0 {
+			return
+		}
+		listed := listedFiles(work, wt)
+		for _, rel := range opts.Skip {
+			if work.Err() != nil {
+				return
+			}
+			if _, ok := slices.BinarySearch(listed, rel); !ok {
+				continue
+			}
+			if ms := m.Find([]byte(texts[rel].String()), search.DefaultMaxResults); len(ms) > 0 {
+				add(search.FileMatches{Path: rel, Matches: ms})
+			}
+		}
+	})
+	if _, err = wt.Search(work, q, opts, add); err != nil {
+		stop()
+	}
+	here.Wait()
+	if limitHit {
+		err = nil // stopped here
+	}
+	return limitHit, err
+}
+
+// listedFiles returns the worktree's file list once its first listing is
+// done, for a search started as the window opens; after a few seconds,
+// what it holds then. The worktree tells of listings only through its
+// watch, which is the session's, so the list is looked at until it is
+// complete.
+func listedFiles(ctx context.Context, wt host.Worktree) []string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		snap := wt.Files()
+		if snap.Ready {
+			return snap.Paths
+		}
+		select {
+		case <-ctx.Done():
+			return snap.Paths
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 // openTexts returns the text of the worktree's open documents, by path
@@ -290,26 +369,14 @@ func (st *searchState) run() {
 // snapshots live as long as the search.
 func (sess *Session) openTexts() map[string]editor.Snapshot {
 	out := map[string]editor.Snapshot{}
-	for _, doc := range sess.win.app.docs.Documents() {
-		rel, ok := relWithin(sess.root, doc.Path().Peek())
+	for _, doc := range sess.machine.docs.Documents() {
+		rel, ok := sess.relWithin(doc.Path().Peek())
 		if !ok || rel == "" || doc.Format().Peek().Kind != document.Text {
 			continue
 		}
 		out[rel] = doc.Buffer().Snapshot()
 	}
 	return out
-}
-
-// indexed returns the worktree's file list once its first scan is done,
-// for a search started as the window opens; after a few seconds, what it
-// holds then.
-func indexed(ctx context.Context, files *fileindex.Index) *fileindex.Snapshot {
-	select {
-	case <-files.Ready():
-	case <-ctx.Done():
-	case <-time.After(5 * time.Second):
-	}
-	return files.Snapshot()
 }
 
 // splitGlobs splits a field of file patterns at the commas outside
@@ -470,6 +537,10 @@ func (w *Window) replaceInFiles() {
 
 // Replacing.
 
+// replaceAtOnce is how many files are replaced in at once: each is read
+// and saved, which on a machine far away is mostly waiting.
+const replaceAtOnce = 8
+
 // replaceAll replaces every match the results show once the user
 // confirms.
 func (st *searchState) replaceAll() {
@@ -510,8 +581,8 @@ func countMatches(files []*fileResult) int {
 }
 
 // replaceFiles replaces the matches of files, or only the match at index
-// only of the one file, one file after the other, then says what it did
-// when asked to or when it skipped some.
+// only of the one file, a few files at once, then says what it did when
+// asked to or when it skipped some.
 func (st *searchState) replaceFiles(files []*fileResult, only int, report bool) {
 	m, gen := st.matcher, st.gen
 	if m == nil {
@@ -520,30 +591,36 @@ func (st *searchState) replaceFiles(files []*fileResult, only int, report bool) 
 	st.replacing.Set(true)
 	st.notice.Set("")
 	var replaced, skipped, changed int
-	var next func(i int)
-	next = func(i int) {
+	var started, ended int // of files
+	var next func()
+	next = func() {
 		if st.sess.ctx.Err() != nil {
 			// The window closed: the files left stay as they are, rather
 			// than be edited where nothing shows them.
 			return
 		}
-		if i == len(files) {
+		if ended == len(files) {
 			st.replacing.Set(false)
 			if gen == st.gen && (report || skipped > 0) {
 				st.notice.Set(replaceNotice(replaced, changed, skipped))
 			}
 			return
 		}
-		st.replaceFile(m, gen, files[i], only, func(r, s int) {
-			replaced += r
-			skipped += s
-			if r > 0 {
-				changed++
-			}
-			next(i + 1)
-		})
+		for started < len(files) && started-ended < replaceAtOnce {
+			f := files[started]
+			started++
+			st.replaceFile(m, gen, f, only, func(r, s int) {
+				ended++
+				replaced += r
+				skipped += s
+				if r > 0 {
+					changed++
+				}
+				next()
+			})
+		}
 	}
-	next(0)
+	next()
 }
 
 func replaceNotice(replaced, files, skipped int) string {
@@ -557,16 +634,15 @@ func replaceNotice(replaced, files, skipped int) string {
 
 // replaceFile replaces in the document of f the matches of f the results
 // show, or the one at index only, then saves it; done gets how many it
-// replaced and how many it skipped.
+// replaced and how many it skipped, once the save ended.
 func (st *searchState) replaceFile(m *search.Matcher, gen int, f *fileResult, only int, done func(replaced, skipped int)) {
 	sess := st.sess
 	want := len(f.matches)
 	if only >= 0 {
 		want = 1
 	}
-	abs := filepath.Join(sess.root, filepath.FromSlash(f.path))
-	sess.win.app.whenRestored(func() {
-		sess.win.app.docs.Open(abs, func(doc *document.Document, err error) {
+	sess.machine.whenRestored(func() {
+		sess.machine.docs.Open(sess.abs(f.path), func(doc *document.Document, err error) {
 			if err != nil {
 				done(0, want)
 				return
@@ -583,25 +659,27 @@ func (st *searchState) replaceFile(m *search.Matcher, gen int, f *fileResult, on
 			}
 			if n == 0 {
 				doc.Release()
-			} else {
-				doc.Touch()
-				st.save(doc)
+				done(0, want)
+				return
 			}
-			done(n, want-n)
+			doc.Touch()
+			st.save(doc, func() { done(n, want-n) })
 		})
 	})
 }
 
-// save writes a document a replacement edited, which it holds. One that
+// save writes a document a replacement edited, which it holds, then runs
+// done, whether it saved or not. One that
 // can't be saved at once, as when its file changed on disk since it was
 // read, shows in a tab, so that the replacement is never unsaved out of
 // sight, and goes through the usual save flow there, which asks what to
 // do; if the window closed meanwhile, the next session of its worktree
 // shows it.
-func (st *searchState) save(doc *document.Document) {
+func (st *searchState) save(doc *document.Document, done func()) {
 	sess := st.sess
 	a := sess.win.app
 	doc.Save(func(err error) {
+		defer done()
 		if err == nil {
 			a.wrote(doc)
 			doc.Release()
@@ -612,7 +690,7 @@ func (st *searchState) save(doc *document.Document) {
 			// its unsaved changes, and Hot Exit backs it up, so the
 			// replacement outlives the window and the app.
 			doc.Release()
-			a.unclaimed = append(a.unclaimed, doc)
+			sess.machine.unclaimed = append(sess.machine.unclaimed, doc)
 			return
 		}
 		if a.tabsOf(doc) == 0 {
@@ -926,8 +1004,7 @@ func (st *searchState) resultsList() {
 func (st *searchState) open(f *fileResult, match int, preview bool) {
 	m := f.matches[match]
 	at, to := editor.Pos(m.Start), editor.Pos(m.End)
-	st.sess.openFile(filepath.Join(st.sess.root, filepath.FromSlash(f.path)),
-		openOptions{at: &at, to: &to, preview: preview, focus: !preview})
+	st.sess.openFile(st.sess.abs(f.path), openOptions{at: &at, to: &to, preview: preview, focus: !preview})
 }
 
 func (st *searchState) fileRow(f *fileResult, lr ui.ListRow) {

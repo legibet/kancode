@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"os/exec"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -141,12 +141,17 @@ func (sess *Session) gitView() {
 		ui.Show(sess.removed, sess.removedNote, sess.gitPanel)
 	}, func() {
 		// The folder may well be in a worktree: without a git to use,
-		// KanCode can't tell.
-		if v, err := gitVersion(); err != nil {
-			gitUnavailable(v, err)
-			return
-		}
-		emptyNote("No Git repository", "This folder is not in a Git worktree.")
+		// KanCode can't tell. Until its machine's git is checked, the
+		// view says nothing.
+		ui.Dynamic(func() {
+			switch g := sess.machine.git.Get(); {
+			case !g.done:
+			case g.err != nil:
+				gitUnavailable(g.version, g.err)
+			default:
+				emptyNote("No Git repository", "This folder is not in a Git worktree.")
+			}
+		})
 	})
 }
 
@@ -352,7 +357,8 @@ func (sess *Session) statusErrorCard() {
 }
 
 // gitUnavailable fills the Git panel of a folder opened while KanCode
-// couldn't use git (gitVersion): missing, too old, or failing to run.
+// couldn't use git (host.Host.GitVersion): missing, too old, or failing
+// to run.
 func gitUnavailable(version string, err error) {
 	c := ui.Current()
 	title := "Git isn't working"
@@ -570,7 +576,7 @@ func (sess *Session) noticeFor(err error) *notice {
 	case errors.Is(err, git.ErrNoRemote):
 		return &notice{title: "This repository has no remote."}
 	case errors.As(err, &out):
-		return &notice{title: fmt.Sprintf("“%s” is checked out in %s.", out.Branch, filepath.Base(out.Worktree)),
+		return &notice{title: fmt.Sprintf("“%s” is checked out in %s.", out.Branch, sess.machine.paths.Base(out.Worktree)),
 			action: "Open Worktree", run: func() { sess.win.switchTo(out.Worktree, nil) }}
 	case errors.As(err, &gerr):
 		return &notice{title: "git " + gerr.Args[0] + " failed", detail: strings.TrimSpace(string(gerr.Output))}
@@ -622,7 +628,7 @@ func (sess *Session) worktreeFileOf(t *Tab) string {
 	if p == "" {
 		return ""
 	}
-	rel, _ := relWithin(sess.root, p)
+	rel, _ := sess.relWithin(p)
 	return rel
 }
 
@@ -708,7 +714,7 @@ func (sess *Session) openChange(r changeRow, preview bool) {
 		sess.openDiff(spec, preview)
 		return
 	}
-	sess.openFile(filepath.Join(sess.root, filepath.FromSlash(r.entry.Path)), openOptions{preview: preview})
+	sess.openFile(sess.abs(r.entry.Path), openOptions{preview: preview})
 }
 
 // fileChangeRow fills row, the list's, with a file of a group.
@@ -718,7 +724,7 @@ func (sess *Session) fileChangeRow(r changeRow, row ui.Element) {
 	if dir == "." {
 		dir = ""
 	}
-	abs := filepath.Join(sess.root, filepath.FromSlash(e.Path))
+	abs := sess.abs(e.Path)
 	// A click shows the change as a preview; a double click keeps it, as
 	// the list activates the row.
 	row.OnClick(func() { sess.openChange(r, true) })
@@ -771,8 +777,8 @@ func (sess *Session) stage(es []git.Entry) {
 	})
 }
 
-// saveFiles saves the open documents of paths with unsaved changes, one
-// after the other, then runs then; a save that fails or is canceled stops.
+// saveFiles saves the open documents of paths with unsaved changes, all
+// at once, then runs then, unless a save fails or is canceled.
 func (sess *Session) saveFiles(paths []string, then func()) {
 	var dirty []*document.Document
 	for _, p := range paths {
@@ -780,21 +786,24 @@ func (sess *Session) saveFiles(paths []string, then func()) {
 			dirty = append(dirty, doc)
 		}
 	}
-	var next func(i int)
-	next = func(i int) {
-		if i == len(dirty) {
-			then()
-			return
-		}
-		sess.win.save(dirty[i], func() { next(i + 1) })
+	if len(dirty) == 0 {
+		then()
+		return
 	}
-	next(0)
+	left := len(dirty)
+	for _, doc := range dirty {
+		sess.win.save(doc, func() {
+			if left--; left == 0 {
+				then()
+			}
+		})
+	}
 }
 
 // docOf returns the open document of the worktree file at rel, if any.
 func (sess *Session) docOf(rel string) *document.Document {
-	abs := filepath.Join(sess.root, filepath.FromSlash(rel))
-	for _, doc := range sess.win.app.docs.Documents() {
+	abs := sess.abs(rel)
+	for _, doc := range sess.machine.docs.Documents() {
 		if doc.Path().Peek() == abs {
 			return doc
 		}
@@ -818,7 +827,7 @@ func (sess *Session) unstage(es []git.Entry) {
 
 // discard throws away the worktree's changes of entries once the user
 // confirms: tracked files go back to the index, untracked ones go to the
-// trash.
+// trash, or are deleted on a machine whose trash the desktop doesn't reach.
 func (sess *Session) discard(es []git.Entry) {
 	if len(es) == 0 {
 		return
@@ -836,8 +845,12 @@ func (sess *Session) discard(es []git.Entry) {
 		msg = fmt.Sprintf("Discard the changes in “%s”?", path.Base(es[0].Path))
 	}
 	detail := "This can't be undone."
-	if len(untracked) > 0 {
+	switch {
+	case len(untracked) == 0:
+	case sess.machine.local:
 		detail = "Changes to tracked files can't be undone. Untracked files go to the Trash."
+	default:
+		detail = "This can't be undone. Untracked files are deleted permanently."
 	}
 	go func() {
 		res, err := mygo.Dialog.Message(mygo.MessageOptions{
@@ -871,16 +884,35 @@ func (sess *Session) discardNow(tracked, untracked []string) {
 			}
 			done = append(done, tracked...)
 		}
-		for _, p := range untracked {
-			if err := ctx.Err(); err != nil {
-				return err // canceled: between files
-			}
-			if err := mygo.Shell.TrashItem(filepath.Join(sess.root, filepath.FromSlash(p))); err != nil {
-				return err
-			}
-			done = append(done, p)
+		remove := func(path string) error { return sess.machine.Remove(ctx, path) }
+		if sess.machine.local {
+			remove = mygo.Shell.TrashItem
 		}
-		return nil
+		// Some at a time, as each is a wait for a machine far away. Canceled,
+		// or once one fails, no other starts.
+		var wg sync.WaitGroup
+		var mu sync.Mutex // guards done
+		stop, fail := context.WithCancelCause(ctx)
+		defer fail(nil)
+		slots := make(chan struct{}, 16)
+		for _, p := range untracked {
+			slots <- struct{}{}
+			if stop.Err() != nil {
+				break
+			}
+			wg.Go(func() {
+				defer func() { <-slots }()
+				if err := remove(sess.abs(p)); err != nil {
+					fail(err)
+					return
+				}
+				mu.Lock()
+				defer mu.Unlock()
+				done = append(done, p)
+			})
+		}
+		wg.Wait()
+		return context.Cause(stop)
 	}, nil)
 }
 

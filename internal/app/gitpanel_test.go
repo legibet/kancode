@@ -3,12 +3,15 @@ package app
 import (
 	"fmt"
 	"image"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/git"
 )
 
@@ -99,6 +102,63 @@ func TestChangesFollowActiveTab(t *testing.T) {
 	}
 	if se := tt.StaticEffects(); len(se) > 0 {
 		t.Errorf("static effects: %+v", se)
+	}
+}
+
+// A folder without a repository says nothing of Git until its machine's
+// git is checked, then why there is no repository to show.
+func TestGitViewWithoutRepository(t *testing.T) {
+	sess := testSession(t)
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(260), s.Height(300)).Children(sess.gitView)
+	}, 260, 300)
+	defer tt.Close()
+	notes := []string{"No Git repository", "Git not found", "Git 2.20.1 is too old"}
+	shows := func(want string) {
+		t.Helper()
+		tt.Advance(20 * time.Millisecond)
+		for _, n := range notes {
+			if _, ok := tt.Find(n); ok != (n == want) {
+				t.Errorf("%q shown = %v, want only %q", n, ok, want)
+			}
+		}
+	}
+
+	shows("")
+	sess.machine.git.Set(gitCheck{done: true, version: "2.54.0"})
+	shows("No Git repository")
+	sess.machine.git.Set(gitCheck{done: true, err: exec.ErrNotFound})
+	shows("Git not found")
+	sess.machine.git.Set(gitCheck{done: true, version: "2.20.1", err: git.ErrUnsupportedVersion})
+	shows("Git 2.20.1 is too old")
+}
+
+// What is staged is what is on disk: every file with unsaved changes is
+// saved before the staging runs, once.
+func TestSaveFilesBeforeStaging(t *testing.T) {
+	sess := testSession(t)
+	names := []string{"a.txt", "b.txt", "c.txt"}
+	for _, name := range names {
+		doc := openDoc(t, sess, name, "old\n")
+		defer doc.Release()
+		if name != "c.txt" {
+			doc.Buffer().Edit(editor.Edit{Start: 0, End: doc.Buffer().Len(), Text: "new\n"})
+			doc.Touch()
+		}
+	}
+	ran := 0
+	sess.saveFiles(names, func() {
+		ran++
+		for name, want := range map[string]string{"a.txt": "new\n", "b.txt": "new\n", "c.txt": "old\n"} {
+			if got, err := os.ReadFile(filepath.Join(sess.root, name)); err != nil || string(got) != want {
+				t.Errorf("%s holds %q, %v as the staging runs, want %q", name, got, err, want)
+			}
+		}
+	})
+	wait(t, sess, func() bool { return ran > 0 })
+	sess.saveFiles(names, func() { ran++ })
+	if ran != 2 {
+		t.Errorf("ran %d times, want once for each call", ran)
 	}
 }
 

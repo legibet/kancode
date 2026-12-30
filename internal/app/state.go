@@ -300,7 +300,8 @@ func (w *Window) startSession(sess *Session) {
 // path: in a tab saved, or as a file of its worktree.
 func (w *Window) willRestore(path string) bool {
 	shows := func(root string, s *savedSession) bool {
-		return within(root, path) || slices.ContainsFunc(s.Groups, func(g savedGroup) bool {
+		// A session without a folder, whose root is "", has only its tabs.
+		return root != "" && w.machine.within(root, path) || slices.ContainsFunc(s.Groups, func(g savedGroup) bool {
 			return slices.ContainsFunc(g.Tabs, func(t savedTab) bool { return t.Path == path })
 		})
 	}
@@ -413,25 +414,46 @@ func (sess *Session) restore(s *savedSession) {
 	}
 	sess.recent = s.Recent
 	sess.recentTargets = s.Compare
-	a := sess.win.app
-	a.whenRestored(func() {
+	m := sess.machine
+	m.whenRestored(func() {
 		docs := map[string]*document.Document{}
+		// The files whose documents restored diffs show on their right,
+		// which they open only as they load.
+		inDiffs := map[string]bool{}
 		pending := 1
 		done := func() {
 			if pending--; pending == 0 {
-				sess.restoreTabs(s, docs)
+				sess.restoreTabs(s, docs, inDiffs)
 			}
 		}
 		for _, sg := range s.Groups {
 			for _, st := range sg.Tabs {
+				if st.Diff != nil {
+					// Git may spell the path another way than the disk does,
+					// as in another case, which names the unclaimed documents.
+					if len(m.unclaimed) > 0 && st.Diff.spec().onWorktree() {
+						p := sess.abs(st.Diff.Path)
+						pending++
+						go func() {
+							if info, err := m.Stat(sess.ctx, p); err == nil {
+								p = info.Path
+							}
+							m.app.post(func() {
+								inDiffs[p] = true
+								done()
+							})
+						}()
+					}
+					continue
+				}
 				_, viewer := st.viewer()
-				if _, seen := docs[st.Path]; st.Diff != nil || viewer || seen {
+				if _, seen := docs[st.Path]; viewer || seen {
 					continue
 				}
 				p := st.Path
 				docs[p] = nil
 				pending++
-				a.docs.Open(p, func(doc *document.Document, err error) {
+				m.docs.Open(p, func(doc *document.Document, err error) {
 					if err == nil {
 						docs[p] = doc
 					}
@@ -445,13 +467,11 @@ func (sess *Session) restore(s *savedSession) {
 
 func isViewer(path string) bool { return isViewerImage(path) || isPDF(path) }
 
-func (sess *Session) restoreTabs(s *savedSession, docs map[string]*document.Document) {
+// restoreTabs makes the groups and tabs of s, of the documents docs opened
+// for them, by path. inDiffs are the files whose documents its diffs show.
+func (sess *Session) restoreTabs(s *savedSession, docs map[string]*document.Document, inDiffs map[string]bool) {
 	sess.restoring = nil
-	a := sess.win.app
 	used := map[*document.Document]bool{}
-	// The files whose documents restored diffs show on their right, which
-	// they open only as they load.
-	inDiffs := map[string]bool{}
 	if sess.ctx.Err() == nil {
 		groups := sess.groups.Peek()
 		opened := ui.Untrack(sess.hasTabs)
@@ -479,10 +499,6 @@ func (sess *Session) restoreTabs(s *savedSession, docs map[string]*document.Docu
 				case st.Diff != nil:
 					t = sess.newDiffTab(st.Diff.spec(), st.Preview)
 					diffs = append(diffs, t.diff)
-					if t.diff.spec.onWorktree() {
-						p, _ := document.Canonical(t.path)
-						inDiffs[p] = true
-					}
 				case viewer:
 					if !shown(kind, st.Path) {
 						t = sess.viewerTab(kind, st.Path, st.Preview)
@@ -529,7 +545,8 @@ func (sess *Session) restoreTabs(s *savedSession, docs map[string]*document.Docu
 			doc.Release()
 		}
 	}
-	a.unclaimed = slices.DeleteFunc(a.unclaimed, func(d *document.Document) bool { return used[d] || inDiffs[d.Path().Peek()] })
+	m := sess.machine
+	m.unclaimed = slices.DeleteFunc(m.unclaimed, func(d *document.Document) bool { return used[d] || inDiffs[d.Path().Peek()] })
 	sess.showUnclaimed()
 }
 
@@ -626,7 +643,7 @@ func (w *Window) askUnsaved(dirty []*document.Document, then func()) {
 		w.native.Update(func() {
 			switch res.Button {
 			case 0:
-				w.saveThen(dirty, 0, then)
+				w.saveThen(dirty, then)
 			case 1:
 				n := len(dirty)
 				for _, d := range dirty {
@@ -641,17 +658,41 @@ func (w *Window) askUnsaved(dirty []*document.Document, then func()) {
 	}()
 }
 
-// saveThen saves docs from i on, one at a time as saving may ask where or
-// what to do, and runs then once all are saved: edits made meanwhile
-// leave one unsaved, which keeps what shows it.
-func (w *Window) saveThen(docs []*document.Document, i int, then func()) {
-	if i == len(docs) {
+// saveThen saves docs together, and runs then once all are saved: edits
+// made meanwhile leave one unsaved, which keeps what shows it. Those that
+// didn't save are seen to after, one at a time as each may ask where or
+// what to do, up to the first left unsaved.
+func (w *Window) saveThen(docs []*document.Document, then func()) {
+	errs := make([]error, len(docs))
+	var settle func(i int)
+	settle = func(i int) {
+		for i < len(docs) && errs[i] == nil {
+			i++
+		}
+		if i < len(docs) {
+			w.saveFailed(docs[i], document.SaveManual, errs[i], func() { settle(i + 1) })
+			return
+		}
 		if !slices.ContainsFunc(docs, func(d *document.Document) bool { return d.Dirty().Peek() }) {
 			then()
 		}
+	}
+	if len(docs) == 0 {
+		then()
 		return
 	}
-	w.save(docs[i], func() { w.saveThen(docs, i+1, then) })
+	left := len(docs)
+	for i, d := range docs {
+		d.Save(func(err error) {
+			if err == nil {
+				w.app.wrote(d)
+			}
+			errs[i] = err
+			if left--; left == 0 {
+				settle(0)
+			}
+		})
+	}
 }
 
 // close closes w without asking again.

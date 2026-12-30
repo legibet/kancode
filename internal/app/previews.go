@@ -1,14 +1,21 @@
 package app
 
 import (
+	"context"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
 
+	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/document"
+	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/preview"
 )
 
@@ -21,10 +28,10 @@ import (
 var viewerExts = []string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg"}
 
 func isViewerImage(p string) bool {
-	return slices.Contains(viewerExts, strings.ToLower(filepath.Ext(p)))
+	return slices.Contains(viewerExts, strings.ToLower(path.Ext(p)))
 }
 
-func isPDF(p string) bool { return strings.EqualFold(filepath.Ext(p), ".pdf") }
+func isPDF(p string) bool { return strings.EqualFold(path.Ext(p), ".pdf") }
 
 // isMarkdown reports whether a text tab's document is Markdown.
 func isMarkdown(t *Tab) bool {
@@ -60,35 +67,95 @@ func (sess *Session) openViewer(path string, opts openOptions) bool {
 	return true
 }
 
-// viewerTab makes the tab of an image or a PDF.
+// viewerTab makes the tab of an image or a PDF, which shows nothing until
+// the machine has told of the file.
 func (sess *Session) viewerTab(kind tabKind, path string, asPreview bool) *Tab {
-	name := filepath.Base(path)
+	name := sess.machine.paths.Base(path)
 	t := &Tab{id: sess.id(), kind: kind, path: path, title: func() string { return name },
 		preview: ui.NewSignal(asPreview)}
 	switch kind {
 	case tabImage:
-		t.image = ui.NewSignalFunc(preview.ImageFile(path), func(a, b preview.Image) bool { return a.Key == b.Key })
+		t.image = ui.NewSignalFunc(preview.Image{}, func(a, b preview.Image) bool { return a.Key == b.Key })
+		sess.readImage(t)
 	case tabPDF:
 		// Its web view is made as the tab first shows.
-		t.pdf = preview.NewPDF(sess.win.native, path)
+		var fetch func() (string, error)
+		if m := sess.machine; !m.local {
+			fetch = func() (string, error) {
+				dir, err := mygo.App.Path(mygo.PathCache)
+				if err != nil {
+					return "", err
+				}
+				return m.fetchPDF(sess.ctx, path, filepath.Join(dir, "PDFs"))
+			}
+		}
+		t.pdf = preview.NewPDF(sess.win.native, path, fetch)
 	}
 	return t
 }
 
-// reloadImages shows again the images in or under dir, as a watch hints
-// that something there changed: their keys follow the files' size and
-// time, so only those that changed are decoded again.
+// readImage asks the machine for the file of an image's tab, and shows it
+// when it isn't what the tab shows already.
+func (sess *Session) readImage(t *Tab) {
+	shown, path := t.image.Peek().Key, t.path
+	go func() {
+		var img preview.Image
+		if info, err := sess.machine.Stat(sess.ctx, path); err == nil {
+			img = preview.ImageFile(sess.ctx, sess.machine, info)
+		} else {
+			img = preview.Image{Name: path, Key: "error:" + err.Error(), Load: func() ([]byte, error) { return nil, err }}
+		}
+		sess.win.native.Update(func() {
+			switch {
+			case sess.ctx.Err() != nil:
+			case t.image.Peek().Key != shown:
+				// Another answer came first, which may be the newer one.
+				sess.readImage(t)
+			default:
+				t.image.Set(img)
+			}
+		})
+	}()
+}
+
+// fetchPDF copies the PDF at path to this computer, into dir, and returns
+// the copy's path. Its name tells the machine, and the file's path, size
+// and time, so that a file that didn't change is copied once.
+func (m *machine) fetchPDF(ctx context.Context, path, dir string) (string, error) {
+	info, err := m.Stat(ctx, path)
+	if err != nil {
+		return "", err
+	}
+	// The machine by its address: it lasts as long as the app.
+	id := fmt.Sprintf("%p\x00%s\x00%d\x00%d", m, info.Path, info.Size, info.ModTime.UnixNano())
+	file := filepath.Join(dir, fmt.Sprintf("%x.pdf", host.HashOf([]byte(id))))
+	if _, err := os.Stat(file); err == nil {
+		return file, nil
+	}
+	f, err := m.ReadFile(ctx, path, host.Hash{})
+	if err != nil {
+		return "", err
+	}
+	if !f.Exists {
+		return "", fs.ErrNotExist
+	}
+	return file, writeAtomic(file, f.Data)
+}
+
+// reloadImages asks again for the images in or under dir, as a watch
+// hints that something there changed: their keys follow the files' size
+// and time, so only those that changed are read again.
 func (sess *Session) reloadImages(dir string) {
 	sess.eachTab(func(t *Tab) {
-		if t.kind == tabImage && within(dir, t.path) {
-			t.image.Set(preview.ImageFile(t.path))
+		if t.kind == tabImage && sess.machine.within(dir, t.path) {
+			sess.readImage(t)
 		}
 	})
 }
 
 func (sess *Session) imageView(t *Tab) {
 	var opts preview.ImageViewerOptions
-	if strings.EqualFold(filepath.Ext(t.path), ".svg") {
+	if strings.EqualFold(path.Ext(t.path), ".svg") {
 		opts.OnViewSource = func() { sess.openFile(t.path, openOptions{asText: true}) }
 	}
 	preview.ImageViewer(t.image.Get, opts).Style(grow, s.Width(s.Fill))
@@ -113,9 +180,11 @@ func (sess *Session) markdownView(t *Tab, doc *document.Document) {
 		src := preview.MarkdownSource{
 			Buffer:  doc.Buffer(),
 			Version: doc.Version().Get,
+			Files:   sess.machine,
+			Paths:   sess.machine.paths,
 			Path:    path,
 		}
-		if within(sess.root, path) {
+		if _, ok := sess.relWithin(path); ok {
 			src.Root = sess.root
 		}
 		md := preview.Markdown(src, preview.MarkdownOptions{
@@ -239,14 +308,14 @@ func (sess *Session) markdownTab(doc *document.Document) *Tab {
 
 // openLinked opens a file a preview links to: Markdown as a preview in
 // the focused group, at the heading the link names; others as files.
-func (sess *Session) openLinked(path, fragment string) {
-	if !strings.EqualFold(filepath.Ext(path), ".md") && !strings.EqualFold(filepath.Ext(path), ".markdown") {
-		sess.openFile(path, openOptions{})
+func (sess *Session) openLinked(file, fragment string) {
+	if ext := path.Ext(file); !strings.EqualFold(ext, ".md") && !strings.EqualFold(ext, ".markdown") {
+		sess.openFile(file, openOptions{})
 		return
 	}
 	g := sess.focused.Peek()
-	sess.win.app.whenRestored(func() {
-		sess.win.app.docs.Open(path, func(doc *document.Document, err error) {
+	sess.machine.whenRestored(func() {
+		sess.machine.docs.Open(file, func(doc *document.Document, err error) {
 			if err != nil {
 				return
 			}

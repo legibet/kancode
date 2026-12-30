@@ -3,23 +3,19 @@ package app
 import (
 	"context"
 	"fmt"
-	"os"
 	"path"
-	"path/filepath"
-	"slices"
-	"strings"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
-	"github.com/legibet/kancode/internal/fuzzy"
+	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/preview"
 	"github.com/legibet/kancode/internal/symbols"
 )
 
 // Symbols in the quick input: "@" lists the focused editor's outline,
 // parsed when the mode opens, or a Markdown preview's headings, and "#"
-// the workspace's, from an index the session builds the first time it is
-// asked.
+// the workspace's, from the index the worktree's machine builds the first
+// time it is asked.
 //
 // The outline is parsed whole each time "@" opens. Keeping a syntax tree
 // per open document and feeding it the buffer's edits would parse
@@ -197,23 +193,35 @@ func (w *Window) workspaceSymbolsMode() *quickMode {
 				done([]quickItem{{key: "none", label: "Open a folder to go to its symbols."}})
 				return
 			}
-			ix := sess.symbolIndex()
+			wt := sess.wt
 			if query == "" {
 				done([]quickItem{{key: "hint", label: "Type to search the workspace's symbols."}})
+				if !sess.indexed {
+					// Asked anything, the machine starts to build the index:
+					// ahead of the query, while it is typed.
+					go func() { _, _, _ = wt.Symbols(sess.ctx, "", quickLimit) }()
+				}
 				return
 			}
 			var ctx context.Context
 			ctx, cancel = context.WithCancel(sess.ctx)
-			ready := sess.symbolsReady
 			go func() {
-				items := workspaceSymbolItems(ctx, sess, ix, query)
-				if len(items) == 0 && !ready {
+				syms, indexed, err := wt.Symbols(ctx, query, quickLimit)
+				items := workspaceSymbolItems(sess, syms)
+				switch {
+				case err != nil:
+					items = []quickItem{{key: "none", label: "Can't list the symbols: " + err.Error()}}
+				case len(items) == 0 && !indexed:
 					items = []quickItem{{key: "busy", label: "Indexing symbols…"}}
 				}
 				w.native.Update(func() {
-					if ctx.Err() == nil {
-						done(items)
+					if ctx.Err() != nil {
+						return
 					}
+					if err == nil {
+						sess.indexed = indexed
+					}
+					done(items)
 				})
 			}()
 		},
@@ -225,19 +233,12 @@ func (w *Window) workspaceSymbolsMode() *quickMode {
 	}
 }
 
-// workspaceSymbolItems ranks the index's symbols against query; it runs
-// off the main thread.
-func workspaceSymbolItems(ctx context.Context, sess *Session, ix *symbols.Index, query string) []quickItem {
-	syms := slices.Collect(ix.Symbols())
-	q := fuzzy.PrepareQuery(query)
-	res := fuzzy.Rank(ctx, q, syms, func(sym symbols.WorkspaceSymbol) fuzzy.Item {
-		return fuzzy.Item{Label: sym.Name}
-	}, quickLimit)
-	items := make([]quickItem, 0, len(res))
-	for _, r := range res {
-		sym := syms[r.Index]
-		rel, _ := filepath.Rel(sess.root, sym.Path)
-		rel = filepath.ToSlash(rel)
+// workspaceSymbolItems makes the symbols found the rows of the quick
+// input.
+func workspaceSymbolItems(sess *Session, syms []host.Symbol) []quickItem {
+	items := make([]quickItem, 0, len(syms))
+	for _, sym := range syms {
+		rel := sess.rel(sym.Path)
 		desc := path.Base(rel)
 		if sym.Container != "" {
 			desc = sym.Container + " · " + desc
@@ -247,7 +248,7 @@ func workspaceSymbolItems(ctx context.Context, sess *Session, ix *symbols.Index,
 		items = append(items, quickItem{
 			key:     fmt.Sprintf("%s:%d", rel, sym.Offset),
 			label:   sym.Name,
-			labelHL: toSpans(r.LabelMatches),
+			labelHL: toSpans(sym.Matches),
 			desc:    desc,
 			detail:  sym.Kind.String(),
 			icon:    kindIcon(sym.Kind),
@@ -271,14 +272,14 @@ func fileSymbolItems(sess *Session, rel string, texts map[string]editor.Snapshot
 	if !symbols.Supported(name) {
 		return none
 	}
-	abs := filepath.Join(sess.root, filepath.FromSlash(rel))
+	abs := sess.abs(rel)
 	text, ok := texts[rel]
 	if !ok {
-		data, err := os.ReadFile(abs)
-		if err != nil {
+		f, err := sess.machine.ReadFile(sess.ctx, abs, host.Hash{})
+		if err != nil || !f.Exists {
 			return none
 		}
-		text = editor.NewBuffer(string(data)).Snapshot()
+		text = editor.NewBuffer(string(f.Data)).Snapshot()
 	}
 	o, _ := symbols.ParseOutline(name, text)
 	var items []quickItem
@@ -311,85 +312,17 @@ func fileSymbolItems(sess *Session, rel string, texts map[string]editor.Snapshot
 	return items
 }
 
-// symbolIndex returns the session's index of workspace symbols, building
-// it from the file index the first time; the quick input lists again once
-// the first build is done, and what waits for it runs.
-func (sess *Session) symbolIndex() *symbols.Index {
-	if sess.symbols != nil {
-		return sess.symbols
-	}
-	ix := symbols.NewIndex(0)
-	sess.symbols = ix
-	files, tried, root, ctx := sess.files, sess.filesTried, sess.root, sess.ctx
-	go func() {
-		// The first build reads the files of the worktree's first full
-		// scan: before it ends the list is partial, and the index would be
-		// ready without the symbols of the files missing. Scans after it
-		// update the index (updateSymbols). A scan that failed leaves the
-		// index with what it found, as definitions then fall back to search.
-		select {
-		case <-tried:
-		case <-ctx.Done():
-			return
-		}
-		for _, rel := range files.Snapshot().Paths {
-			if symbols.Supported(rel) {
-				ix.Update(filepath.Join(root, filepath.FromSlash(rel)))
-			}
-		}
-		ix.Wait()
-		sess.win.native.Update(func() {
-			sess.symbolsReady = true
-			if q := sess.win.quick; q.open.Peek() && q.mode != nil && q.mode.prefix == "#" {
-				q.update(q.text.Peek())
-			}
-			for _, fn := range sess.afterSymbols {
-				fn()
-			}
-			sess.afterSymbols = nil
-		})
-	}()
-	return ix
-}
-
-// whenSymbols runs fn once the symbol index's first build is done,
-// starting it if need be.
-func (sess *Session) whenSymbols(fn func()) {
-	sess.symbolIndex()
-	if sess.symbolsReady {
-		fn()
+// symbolsIndexed takes note of the worktree's index of symbols being
+// built, as its watch tells: the quick input listing symbols lists them
+// again, now of every file, unless its rows already come from the whole
+// index.
+func (sess *Session) symbolsIndexed() {
+	if sess.indexed {
 		return
 	}
-	sess.afterSymbols = append(sess.afterSymbols, fn)
-}
-
-// updateSymbols has the symbol index read again the files under dirs, or
-// every file for none, and those of gone, which Update drops if they left.
-func (sess *Session) updateSymbols(dirs []string, gone ...[]string) {
-	ix := sess.symbols
-	if ix == nil {
-		return
+	sess.indexed = true
+	q := sess.win.quick
+	if sess.win.session.Peek() == sess && q.open.Peek() && q.mode != nil && q.mode.prefix == "#" {
+		q.update(q.text.Peek())
 	}
-	root := sess.root
-	paths := sess.files.Snapshot().Paths
-	go func() {
-		under := func(rel string) bool {
-			if len(dirs) == 0 {
-				return true
-			}
-			for _, d := range dirs {
-				if d == "." || rel == d || strings.HasPrefix(rel, d+"/") {
-					return true
-				}
-			}
-			return false
-		}
-		for _, list := range append(gone, paths) {
-			for _, rel := range list {
-				if under(rel) && symbols.Supported(rel) {
-					ix.Update(filepath.Join(root, filepath.FromSlash(rel)))
-				}
-			}
-		}
-	}()
 }

@@ -2,7 +2,6 @@ package app
 
 import (
 	"fmt"
-	"path/filepath"
 	"slices"
 	"sort"
 
@@ -390,9 +389,9 @@ func (sess *Session) reopenClosed() {
 	case viewer:
 		place(sess.viewerTab(kind, st.Path, false))
 	default:
-		a := sess.win.app
-		a.whenRestored(func() {
-			a.docs.Open(st.Path, func(doc *document.Document, err error) {
+		m := sess.machine
+		m.whenRestored(func() {
+			m.docs.Open(st.Path, func(doc *document.Document, err error) {
 				if err != nil || sess.ctx.Err() != nil {
 					if err == nil {
 						doc.Release()
@@ -720,7 +719,7 @@ func (sess *Session) groupView(g *Group) {
 		OnDragOver(func(n *fileNode, in bool) { g.dropIn.Set(in && !n.dir) }).
 		OnDrop(func(n *fileNode, _ ui.Point) {
 			if !n.dir {
-				sess.openFile(filepath.Join(sess.root, filepath.FromSlash(n.rel)), openOptions{group: g, focus: true})
+				sess.openFile(sess.abs(n.rel), openOptions{group: g, focus: true})
 			}
 		}).
 		Children(func() {

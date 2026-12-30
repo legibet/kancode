@@ -5,14 +5,16 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/legibet/kancode/internal/host"
 )
 
-func TestLinkedFile(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	root := t.TempDir()
+func TestTerminalLinks(t *testing.T) {
+	sess := testSession(t)
+	root, home := sess.root, t.TempDir()
+	m := sess.machine
+	m.home.Set(home)
 	for _, p := range []string{
 		filepath.Join(root, "main.go"),
 		filepath.Join(root, "internal", "app", "tab.go"),
@@ -42,11 +44,58 @@ func TestLinkedFile(t *testing.T) {
 		{link: "~/notes.md:5", dir: root, file: filepath.Join(home, "notes.md"), at: &editor.Pos{Line: 4}},
 		{link: "internal/app", dir: root},
 		{link: "missing.go:12", dir: root},
-		{link: "https://example.com/main.go", dir: root},
 	} {
-		file, at, ok := linkedFile(tc.link, tc.dir)
-		if ok != (tc.file != "") || file != tc.file || (at == nil) != (tc.at == nil) || at != nil && *at != *tc.at {
-			t.Errorf("linkedFile(%q, %q) = %q, %v, %v; want %q, %v", tc.link, tc.dir, file, at, ok, tc.file, tc.at)
+		if isURL(tc.link) {
+			t.Errorf("%q is taken for a URL", tc.link)
+		}
+		path, ok := m.linkedPath(tc.link, tc.dir)
+		if !ok {
+			t.Errorf("linkedPath(%q, %q) names no path", tc.link, tc.dir)
+			continue
+		}
+		pl, _ := m.locate(t.Context(), path)
+		if pl.file != tc.file || (pl.at == nil) != (tc.at == nil) || pl.at != nil && *pl.at != *tc.at {
+			t.Errorf("%q in %q opens %q at %v; want %q at %v", tc.link, tc.dir, pl.file, pl.at, tc.file, tc.at)
+		}
+	}
+}
+
+func TestTerminalURLs(t *testing.T) {
+	for link, want := range map[string]bool{
+		"https://example.com/main.go":  true,
+		"http://localhost:8080":        true,
+		"file:///tmp/a.txt":            true,
+		"mailto:12345@example.com":     true,
+		"main.go:12:3":                 false,
+		"Makefile:7":                   false,
+		`C:\dev\main.go:3`:             false,
+		"/etc/hosts":                   false,
+		"~/notes.md":                   false,
+		"internal/app/a.go:7: message": false,
+	} {
+		if isURL(link) != want {
+			t.Errorf("isURL(%q) = %v", link, !want)
+		}
+	}
+}
+
+// A path of another machine is of its own form and home, whatever this
+// computer's are.
+func TestLinkedPathPOSIX(t *testing.T) {
+	m := &machine{paths: host.POSIX, home: ui.NewSignal("")}
+	if path, ok := m.linkedPath("~/a.go", "/work"); ok {
+		t.Errorf("found %q in a home directory not known yet", path)
+	}
+	m.home.Set("/home/me")
+	for link, want := range map[string]string{
+		"~":          "/home/me",
+		"~/a.go:3":   "/home/me/a.go:3",
+		"~other/a":   "/work/~other/a",
+		"/etc/fstab": "/etc/fstab",
+		"../b.go":    "/b.go",
+	} {
+		if path, ok := m.linkedPath(link, "/work"); !ok || path != want {
+			t.Errorf("linkedPath(%q) = %q, %v; want %q", link, path, ok, want)
 		}
 	}
 }

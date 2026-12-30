@@ -4,6 +4,9 @@
 package preview
 
 import (
+	"context"
+	"errors"
+	"io/fs"
 	"net/url"
 	"slices"
 	"strconv"
@@ -16,6 +19,7 @@ import (
 	"github.com/egoist/mygo/ui/markdown"
 	"github.com/egoist/mygo/ui/markdown/parser"
 	"github.com/egoist/mygo/ui/netimage"
+	"github.com/legibet/kancode/internal/host"
 )
 
 // MarkdownSource is the document a Markdown preview shows.
@@ -26,8 +30,13 @@ type MarkdownSource struct {
 	// preview follows its changes, a moment after the last (an editor's
 	// State.Version, or the app's own signal of the document's edits).
 	Version func() uint64
+	// Files is the machine the document's file is on, where its links and
+	// images are read, and Paths the form of its paths.
+	Files host.Files
+	Paths host.Paths
 	// Path is the document's file, "" for an untitled one: relative
-	// links and images are relative to its directory.
+	// links and images are relative to its directory. It and Root are
+	// identities, as host.File.Path.
 	Path string
 	// Root is the worktree's root: links and images resolve to files
 	// inside it only, "/docs/a.png" to its docs directory, as on GitHub.
@@ -77,7 +86,9 @@ func (m *MarkdownPreview) RevealAnchor(name string) bool { return m.pv.revealAnc
 
 // preview is what a Markdown preview keeps.
 type preview struct {
-	c   *ui.Context
+	c *ui.Context
+	// ctx ends with the preview.
+	ctx context.Context
 	src MarkdownSource
 	o   MarkdownOptions
 	th  *markdown.Theme
@@ -152,7 +163,11 @@ const previewExtensions = parser.Default | parser.ExtDollarMath | parser.ExtFron
 // Markdown shows a preview of a Markdown document, following its edits.
 func Markdown(src MarkdownSource, o MarkdownOptions) *MarkdownPreview {
 	c := ui.Current()
-	pv := &preview{c: c, src: src, o: o, doc: parser.New(previewExtensions), alive: true,
+	if src.Root == "" && src.Path != "" {
+		src.Root = src.Paths.Dir(src.Path)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	pv := &preview{c: c, ctx: ctx, src: src, o: o, doc: parser.New(previewExtensions), alive: true,
 		sections: ui.NewSignalFunc[[]*section](nil, slices.Equal),
 		headings: ui.NewSignalFunc[[]Heading](nil, slices.Equal),
 		mathGen:  ui.NewSignal(0),
@@ -163,6 +178,7 @@ func Markdown(src MarkdownSource, o MarkdownOptions) *MarkdownPreview {
 	pv.th = previewTheme(ui.Untrack(c.Theme))
 	ui.OnCleanup(func() {
 		pv.alive = false
+		cancel()
 		if pv.updating != nil {
 			pv.updating()
 		}
@@ -431,15 +447,38 @@ func (pv *preview) follow(dest string) {
 			pv.c.OpenURL(dest)
 		}
 	default:
-		path, fragment, ok := resolveLocal(pv.src.Root, pv.src.Path, dest)
+		path, fragment, ok := resolveLocal(pv.src.Paths, pv.src.Root, pv.src.Path, dest)
 		switch {
 		case !ok:
 		case pv.src.Path != "" && path == pv.src.Path:
 			pv.revealAnchor(fragment)
 		case pv.o.OnOpen != nil:
-			pv.o.OnOpen(path, fragment)
+			go func() {
+				// Nothing is read of a file that isn't there: opening it says so.
+				if _, err := pv.stat(pv.ctx, path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return
+				}
+				pv.c.Post(func() {
+					if pv.alive {
+						pv.o.OnOpen(path, fragment)
+					}
+				})
+			}()
 		}
 	}
+}
+
+// stat asks the document's machine for the file at path, refusing one a
+// symbolic link leads to out of the root. Call it off the main thread.
+func (pv *preview) stat(ctx context.Context, path string) (host.FileInfo, error) {
+	info, err := pv.src.Files.Stat(ctx, path)
+	if err != nil {
+		return host.FileInfo{}, err
+	}
+	if _, ok := pv.src.Paths.Within(pv.src.Root, info.Path); !ok {
+		return host.FileInfo{}, fs.ErrPermission
+	}
+	return info, nil
 }
 
 // revealAnchor scrolls to the heading of the slug name, or the HTML
@@ -562,24 +601,23 @@ func (pv *preview) imageSource(url string) ui.Reader[ui.ImageSource] {
 		return netimage.Load(url, netimage.Options{MaxSide: previewImageSide})
 	}
 	out := ui.NewSignal[ui.ImageSource](nil)
-	path, _, ok := resolveLocal(pv.src.Root, pv.src.Path, url)
+	path, _, ok := resolveLocal(pv.src.Paths, pv.src.Root, pv.src.Path, url)
 	if !ok {
 		return out
 	}
-	c := pv.c
-	alive := true
-	ui.OnCleanup(func() { alive = false })
+	ctx, cancel := context.WithCancel(pv.ctx)
+	ui.OnCleanup(cancel)
 	go func() {
-		key, err := fileKey(path)
+		info, err := pv.stat(ctx, path)
 		if err != nil {
 			return
 		}
-		pic, err := pictures.load(key+"\x00"+itoa(previewImageSide), path, previewImageSide, func() ([]byte, error) { return readImageFile(path) })
+		pic, err := pictures.load(ImageFile(ctx, pv.src.Files, info), previewImageSide)
 		if err != nil {
 			return
 		}
-		c.Post(func() {
-			if alive {
+		pv.c.Post(func() {
+			if ctx.Err() == nil {
 				out.Set(pic.src)
 			}
 		})

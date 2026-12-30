@@ -32,6 +32,9 @@ type Window struct {
 	// opens: MyGo keeps its place on screen by it.
 	slot int
 
+	// machine is where the window's project is: this computer for a
+	// window without one.
+	machine *machine
 	// The project. root is the first worktree opened, or the plain
 	// directory; "" without a project.
 	root      string
@@ -83,13 +86,14 @@ type Window struct {
 // session, without a folder, isn't started: a project loaded at once
 // replaces it before it takes any document, and a window that stays
 // without one starts it (newEmptyWindow).
-func newWindow(a *App, slot int) *Window {
+func newWindow(a *App, m *machine, slot int) *Window {
 	fresh := slot == 0
 	if fresh {
 		slot = a.freeSlot()
 	}
 	w := &Window{
 		app:            a,
+		machine:        m,
 		slot:           slot,
 		worktrees:      ui.NewSignalFunc([]git.Worktree(nil), nil),
 		worktreesErr:   ui.NewSignalFunc[error](nil, nil),

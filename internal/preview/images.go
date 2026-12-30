@@ -3,18 +3,17 @@ package preview
 import (
 	"bytes"
 	"container/list"
-	"errors"
 	"fmt"
 	"image"
 	_ "image/gif"  // DecodeBitmap decodes GIF
 	_ "image/jpeg" // and JPEG
 	_ "image/png"  // and PNG
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/legibet/kancode/internal/host"
 	_ "golang.org/x/image/bmp"  // the image viewer shows BMP
 	_ "golang.org/x/image/webp" // and WebP
 )
@@ -94,14 +93,24 @@ type pictureCache struct {
 	limit   int64
 	held    int64
 	order   *list.List // of *cachedPicture, the most recent first
-	entries map[string]*list.Element
+	entries map[pictureKey]*list.Element
 	// loading are the loads running, which others asking for the same
 	// key wait for rather than decode again.
-	loading map[string]*pictureLoad
+	loading map[pictureKey]*pictureLoad
+}
+
+// pictureKey names a decoded image: the content decoded, and the longest
+// side its bitmap may have.
+type pictureKey struct {
+	// files is the machine of a file, as two may have files of the same
+	// path, size and time; nil for content its key alone names.
+	files host.Files
+	key   string
+	side  int
 }
 
 type cachedPicture struct {
-	key string
+	key pictureKey
 	pic *picture
 }
 
@@ -116,11 +125,11 @@ type pictureLoad struct {
 var pictures = newPictureCache(256 << 20)
 
 func newPictureCache(limit int64) *pictureCache {
-	return &pictureCache{limit: limit, order: list.New(), entries: map[string]*list.Element{}, loading: map[string]*pictureLoad{}}
+	return &pictureCache{limit: limit, order: list.New(), entries: map[pictureKey]*list.Element{}, loading: map[pictureKey]*pictureLoad{}}
 }
 
 // get returns the picture kept under key.
-func (c *pictureCache) get(key string) (*picture, bool) {
+func (c *pictureCache) get(key pictureKey) (*picture, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.entries[key]; ok {
@@ -132,7 +141,7 @@ func (c *pictureCache) get(key string) (*picture, bool) {
 
 // put keeps pic under key, letting go of the pictures used longest ago
 // beyond the limit; the one just put stays even when it alone is larger.
-func (c *pictureCache) put(key string, pic *picture) {
+func (c *pictureCache) put(key pictureKey, pic *picture) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.entries[key]; ok {
@@ -150,9 +159,11 @@ func (c *pictureCache) put(key string, pic *picture) {
 	}
 }
 
-// load returns the picture under key, decoding what read returns when
-// the cache has none. Call it off the main thread: it reads and decodes.
-func (c *pictureCache) load(key, name string, maxSide int, read func() ([]byte, error)) (*picture, error) {
+// load returns the picture of im, with no more than maxSide pixels along
+// its longer side, reading and decoding it when the cache has none: call
+// it off the main thread.
+func (c *pictureCache) load(im Image, maxSide int) (*picture, error) {
+	key := pictureKey{files: im.files, key: im.Key, side: maxSide}
 	if pic, ok := c.get(key); ok {
 		return pic, nil
 	}
@@ -166,9 +177,9 @@ func (c *pictureCache) load(key, name string, maxSide int, read func() ([]byte, 
 	c.loading[key] = l
 	c.mu.Unlock()
 
-	data, err := read()
+	data, err := im.Load()
 	if err == nil {
-		l.pic, err = decodePicture(name, data, maxSide)
+		l.pic, err = decodePicture(im.Name, data, maxSide)
 	}
 	l.err = err
 	if err == nil {
@@ -181,31 +192,5 @@ func (c *pictureCache) load(key, name string, maxSide int, read func() ([]byte, 
 	return l.pic, l.err
 }
 
-// fileKey names the file at path as it is now, so that a changed file is
-// decoded anew: its path, size and modification time.
-func fileKey(path string) (string, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return "", err
-	}
-	if !fi.Mode().IsRegular() {
-		return "", errors.New("not a regular file")
-	}
-	return fmt.Sprintf("%s\x00%d\x00%d", path, fi.Size(), fi.ModTime().UnixNano()), nil
-}
-
 // maxFileSize bounds the image files the previews read.
 const maxFileSize = 64 << 20
-
-// readImageFile reads an image file, refusing one larger than the
-// previews show.
-func readImageFile(path string) ([]byte, error) {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return nil, err
-	}
-	if fi.Size() > maxFileSize {
-		return nil, fmt.Errorf("%s is too large to show (%d MB)", filepath.Base(path), fi.Size()>>20)
-	}
-	return os.ReadFile(path)
-}

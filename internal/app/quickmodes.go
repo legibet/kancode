@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -82,7 +81,7 @@ func (w *Window) filesMode() *quickMode {
 				done([]quickItem{{key: "none", label: "Open a folder to go to its files."}})
 				return
 			}
-			snap := sess.files.Snapshot()
+			snap := sess.wt.Files()
 			recent := slices.Clone(sess.recent)
 			if at := strings.LastIndexByte(query, '@'); at > 0 {
 				fileQ, symQ := strings.TrimSpace(query[:at]), strings.TrimSpace(query[at+1:])
@@ -180,7 +179,7 @@ func fileItems(ctx context.Context, sess *Session, query string, snap *fileindex
 		if dir == "." {
 			dir = ""
 		}
-		abs := filepath.Join(sess.root, filepath.FromSlash(rel))
+		abs := sess.abs(rel)
 		it := quickItem{key: rel, label: name, desc: dir, icon: fileIcon(name),
 			labelHL: toSpans(sc.LabelMatches), descHL: toSpans(sc.DescriptionMatches),
 			accept: func() {
@@ -296,46 +295,9 @@ func parseLine(s string) (line, col int, ok bool) {
 	return line, col, true
 }
 
-// rescanFiles brings the session's file index up to date with the
-// directories the watcher hinted at, one scan at a time.
-func (sess *Session) rescanFiles(dirs ...string) {
-	if slices.Contains(dirs, ".") || len(dirs) == 0 {
-		dirs = []string{"."}
-	}
-	sess.filesPending = append(sess.filesPending, dirs...)
-	if sess.filesBusy {
-		return
-	}
-	pending := sess.filesPending
-	sess.filesPending = nil
-	if slices.Contains(pending, ".") {
-		pending = nil
-	}
-	sess.filesBusy = true
-	old := sess.files.Snapshot().Paths
-	go func() {
-		_ = sess.files.Rescan(sess.ctx, pending...)
-		sess.win.native.Update(func() {
-			sess.filesBusy = false
-			if pending == nil {
-				select {
-				case <-sess.filesTried:
-				default:
-					close(sess.filesTried)
-				}
-			}
-			sess.updateSymbols(pending, old)
-			if next := sess.filesPending; len(next) > 0 {
-				sess.filesPending = nil
-				sess.rescanFiles(next...)
-			}
-		})
-	}()
-}
-
 // noteRecent puts a file first among those the session opened lately.
 func (sess *Session) noteRecent(abs string) {
-	rel, ok := relWithin(sess.root, abs)
+	rel, ok := sess.relWithin(abs)
 	if !ok || rel == "" {
 		return
 	}

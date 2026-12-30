@@ -4,14 +4,14 @@ import (
 	"cmp"
 	"errors"
 	"io/fs"
-	"os"
+	"maps"
 	"path"
-	"path/filepath"
 	"slices"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/legibet/kancode/internal/host"
 )
 
 // fileNode is a file or directory of the tree. Directories read their
@@ -32,8 +32,12 @@ type fileNode struct {
 }
 
 type fileTree struct {
-	sess     *Session
-	root     *fileNode
+	sess *Session
+	root *fileNode
+	// dirs are the directories read or being read, by path. One open in
+	// the tree may be read before the directory above it lists it
+	// (readOpen), and gets its row then.
+	dirs     map[string]*fileNode
 	open     *ui.Set[string]
 	selected *ui.Signal[string]
 	scrollTo *ui.Signal[string] // the row to scroll to once the tree has it, "" for none
@@ -46,7 +50,8 @@ type fileTree struct {
 func newFileTree(sess *Session) *fileTree {
 	return &fileTree{
 		sess:     sess,
-		root:     newDirNode("", ""),
+		root:     newDirNode("", "", nil),
+		dirs:     map[string]*fileNode{},
 		open:     ui.NewSet[string](),
 		selected: ui.NewSignal(""),
 		scrollTo: ui.NewSignal(""),
@@ -55,8 +60,28 @@ func newFileTree(sess *Session) *fileTree {
 	}
 }
 
-func newDirNode(rel, name string) *fileNode {
-	return &fileNode{rel: rel, name: name, dir: true, kids: ui.NewSignalFunc([]*fileNode{}, nil)}
+func newDirNode(rel, name string, parent *fileNode) *fileNode {
+	return &fileNode{rel: rel, name: name, dir: true, parent: parent, kids: ui.NewSignalFunc([]*fileNode{}, nil)}
+}
+
+// child returns the node of the entry name of n, nil when n lists none.
+func (n *fileNode) child(name string) *fileNode {
+	if !n.dir {
+		return nil
+	}
+	kids := n.kids.Peek()
+	if i := slices.IndexFunc(kids, func(k *fileNode) bool { return k.name == name }); i >= 0 {
+		return kids[i]
+	}
+	return nil
+}
+
+// parentRel returns the directory holding rel, "" for the root.
+func parentRel(rel string) string {
+	if dir := path.Dir(rel); dir != "." {
+		return dir
+	}
+	return ""
 }
 
 // hiddenNames are left out of the tree, as VS Code's files.exclude
@@ -69,8 +94,9 @@ func (t *fileTree) children(n *fileNode) []*fileNode {
 	if !n.dir {
 		return nil
 	}
-	if !n.loaded && (n == t.root || t.open.Has(n.rel)) {
+	if !n.loaded && !n.loading && (n == t.root || t.open.Has(n.rel)) {
 		t.load(n)
+		t.readOpen()
 	}
 	return t.withEdit(n, n.kids.Get())
 }
@@ -84,39 +110,68 @@ func (t *fileTree) load(n *fileNode) {
 		return
 	}
 	n.loading = true
-	dir := filepath.Join(t.sess.root, filepath.FromSlash(n.rel))
+	t.dirs[n.rel] = n
+	sess := t.sess
+	dir := sess.abs(n.rel)
 	go func() {
-		entries, err := readEntries(dir)
-		t.sess.win.native.Update(func() {
-			n.loading = false
-			n.loaded = true
-			n.kids.Set(mergeEntries(n, entries))
-			if n.again {
-				n.again = false
-				t.load(n)
-			} else if errors.Is(err, fs.ErrNotExist) && n.parent != nil {
-				// The directory went away: its parent lists it no more.
-				t.load(n.parent)
-			}
-		})
+		entries, err := sess.machine.ReadDir(sess.ctx, dir)
+		sess.win.native.Update(func() { t.listed(n, entries, err) })
 	}()
+}
+
+// listed takes in what a load of n read. A read that failed keeps what n
+// listed, as while its machine can't be reached, unless n is gone.
+func (t *fileTree) listed(n *fileNode, entries []host.DirEntry, err error) {
+	n.loading = false
+	if t.dirs[n.rel] != n {
+		return // the directory above lists it no more
+	}
+	gone := errors.Is(err, fs.ErrNotExist)
+	kids := n.kids.Peek()
+	if err == nil || gone {
+		kids = t.merge(n, entries)
+	}
+	n.loaded = true
+	n.kids.Set(kids)
+	if n.again {
+		n.again = false
+		t.load(n)
+	} else if gone && n.parent != nil && n.parent.loaded {
+		// The directory went away: its parent lists it no more.
+		t.load(n.parent)
+	}
+}
+
+// readOpen reads the folders open in the tree that it has not read, all
+// at once: their paths are known before the folders above list them, and
+// one read after the other would each wait for the machine.
+func (t *fileTree) readOpen() {
+	folders := t.open.PeekKeys()
+	slices.Sort(folders) // a folder comes before those in it
+	for _, rel := range folders {
+		parent := t.dirs[parentRel(rel)]
+		if t.dirs[rel] != nil || parent == nil {
+			continue
+		}
+		name := path.Base(rel)
+		n := parent.child(name)
+		if n == nil && parent.loading {
+			n = newDirNode(rel, name, parent)
+		}
+		if n != nil && n.dir {
+			t.load(n)
+		}
+	}
 }
 
 // reload reads again the directory at rel, a hint of the watcher, if the
 // tree has read it; else the closest directory above it that it has read,
 // whose entries may be what changed.
 func (t *fileTree) reload(rel string) {
-	n := t.root
-	if rel != "" {
-		for name := range strings.SplitSeq(rel, "/") {
-			i := slices.IndexFunc(n.kids.Peek(), func(k *fileNode) bool { return k.name == name })
-			if i < 0 || !n.kids.Peek()[i].dir || !n.kids.Peek()[i].loaded {
-				break
-			}
-			n = n.kids.Peek()[i]
-		}
+	for rel != "" && t.dirs[rel] == nil {
+		rel = parentRel(rel)
 	}
-	if n.loaded {
+	if n := t.dirs[rel]; n != nil {
 		t.load(n)
 	}
 }
@@ -124,52 +179,39 @@ func (t *fileTree) reload(rel string) {
 // reloadAll reads again every directory the tree has read, as a session
 // shown again catches up with changes made while it was hidden.
 func (t *fileTree) reloadAll() {
-	var walk func(n *fileNode)
-	walk = func(n *fileNode) {
-		if !n.loaded {
-			return
-		}
+	for _, n := range t.dirs {
 		t.load(n)
-		for _, k := range n.kids.Peek() {
-			if k.dir {
-				walk(k)
-			}
-		}
 	}
-	walk(t.root)
 }
 
-type entry struct {
-	name string
-	dir  bool // a directory, or a symlink to one
-}
-
-// readEntries lists a directory for the tree, leaving out hiddenNames.
-func readEntries(dir string) ([]entry, error) {
-	des, err := os.ReadDir(dir)
-	out := make([]entry, 0, len(des))
-	for _, de := range des {
-		name := de.Name()
-		if hiddenNames[name] {
-			continue
-		}
-		isDir := de.IsDir()
-		if de.Type()&os.ModeSymlink != 0 {
-			if info, err := os.Stat(filepath.Join(dir, name)); err == nil {
-				isDir = info.IsDir()
-			}
-		}
-		out = append(out, entry{name, isDir})
+// relist has the tree list the file or folder at rel, or no more, as an
+// operation just made it or took it away: reading its directory again
+// tells only a wait for the machine later.
+func (t *fileTree) relist(rel string, dir, exists bool) {
+	n := t.dirs[parentRel(rel)]
+	if n == nil || !n.loaded {
+		return
 	}
-	return out, err
+	name := path.Base(rel)
+	var entries []host.DirEntry
+	for _, k := range n.kids.Peek() {
+		if k.name != name {
+			entries = append(entries, host.DirEntry{Name: k.name, Dir: k.dir})
+		}
+	}
+	if exists {
+		entries = append(entries, host.DirEntry{Name: name, Dir: dir})
+	}
+	n.kids.Set(t.merge(n, entries))
 }
 
 // show opens the folders above rel and chooses its row, which the tree
 // scrolls to once it has read them.
 func (t *fileTree) show(rel string) {
-	for d := path.Dir(rel); d != "."; d = path.Dir(d) {
+	for d := parentRel(rel); d != ""; d = parentRel(d) {
 		t.open.Add(d)
 	}
+	t.readOpen()
 	t.selected.Set(rel)
 	t.scrollTo.Set(rel)
 }
@@ -180,7 +222,7 @@ func (t *fileTree) show(rel string) {
 // would open its folders in the tree, which is why VS Code's
 // explorer.autoRevealExclude leaves node_modules out.
 func (t *fileTree) follow(file string) {
-	rel, ok := relWithin(t.sess.root, file)
+	rel, ok := t.sess.relWithin(file)
 	if !ok || isIgnored(t.sess.ignored.Peek(), rel) {
 		return
 	}
@@ -191,8 +233,7 @@ func (t *fileTree) follow(file string) {
 // while it has none or it may still move: a folder above it is closed,
 // or one open before it is not read yet, whose rows will come above it.
 // It walks the rows as ui.Tree does, so a binding reading it follows
-// them, but leaves starting the reads to the tree (children): asked
-// here too, a folder would be read twice.
+// them, but leaves starting the reads to the tree (children).
 func (t *fileTree) rowOf(rel string) int {
 	if rel == "" {
 		return -1
@@ -224,29 +265,47 @@ func (t *fileTree) rowOf(rel string) int {
 	return row
 }
 
-// mergeEntries makes the node's children from entries, keeping the nodes
-// of names that stay, sorted as VS Code sorts: directories first, then
-// by name, case-insensitively.
-func mergeEntries(n *fileNode, entries []entry) []*fileNode {
+// merge makes the node's children from entries, but hiddenNames, keeping
+// the nodes of names that stay, and taking those read already. They are
+// sorted as VS Code sorts: directories first, then by name,
+// case-insensitively. The tree forgets the directories read below n that
+// are there no more.
+func (t *fileTree) merge(n *fileNode, entries []host.DirEntry) []*fileNode {
 	old := make(map[string]*fileNode, len(n.kids.Peek()))
 	for _, k := range n.kids.Peek() {
 		old[k.name] = k
 	}
 	kids := make([]*fileNode, 0, len(entries))
+	folders := map[string]bool{}
 	for _, e := range entries {
-		if k, ok := old[e.name]; ok && k.dir == e.dir {
-			kids = append(kids, k)
+		if hiddenNames[e.Name] {
 			continue
 		}
-		rel := path.Join(n.rel, e.name)
-		if e.dir {
-			k := newDirNode(rel, e.name)
-			k.parent = n
-			kids = append(kids, k)
-		} else {
-			kids = append(kids, &fileNode{rel: rel, name: e.name, parent: n})
+		rel := path.Join(n.rel, e.Name)
+		k := old[e.Name]
+		switch {
+		case k != nil && k.dir == e.Dir:
+		case !e.Dir:
+			k = &fileNode{rel: rel, name: e.Name, parent: n}
+		case t.dirs[rel] != nil:
+			k = t.dirs[rel]
+		default:
+			k = newDirNode(rel, e.Name, n)
+		}
+		kids = append(kids, k)
+		if e.Dir {
+			folders[e.Name] = true
 		}
 	}
+	prefix := ""
+	if n != t.root {
+		prefix = n.rel + "/"
+	}
+	maps.DeleteFunc(t.dirs, func(rel string, _ *fileNode) bool {
+		below, ok := strings.CutPrefix(rel, prefix)
+		name, _, _ := strings.Cut(below, "/")
+		return ok && rel != "" && !folders[name]
+	})
 	slices.SortFunc(kids, func(a, b *fileNode) int {
 		if a.dir != b.dir {
 			if a.dir {
@@ -337,7 +396,7 @@ func (sess *Session) fileTreeList() {
 					r.Toggle()
 					return
 				}
-				sess.openFile(filepath.Join(sess.root, filepath.FromSlash(n.rel)), openOptions{preview: true})
+				sess.openFile(sess.abs(n.rel), openOptions{preview: true})
 			})
 			row.ContextMenu(func(m *ui.Menu) { t.rowMenu(m, n) })
 			// A row dragged onto another goes in its folder, which shows
@@ -366,7 +425,7 @@ func (sess *Session) fileTreeList() {
 		RowLabel(func(n *fileNode) string { return n.name }).
 		OnActivate(func(n *fileNode) {
 			if !n.dir {
-				sess.openFile(filepath.Join(sess.root, filepath.FromSlash(n.rel)), openOptions{focus: true})
+				sess.openFile(sess.abs(n.rel), openOptions{focus: true})
 			}
 		})
 	tree.Ref(&t.el)

@@ -2,8 +2,9 @@ package preview
 
 import (
 	"net/url"
-	"path/filepath"
 	"strings"
+
+	"github.com/legibet/kancode/internal/host"
 )
 
 // hasScheme reports whether dest starts with a URL scheme, as https: or
@@ -25,19 +26,15 @@ func hasScheme(dest string) bool {
 }
 
 // resolveLocal resolves the destination of a link or an image in the
-// document at doc to a file inside root, and returns it with the
+// document at doc to a file inside root, paths of the form given, and
+// returns it with the
 // destination's fragment (without "#"). A destination starting with "/"
 // is relative to root, as GitHub reads it, and any other to the
 // document's directory. It reports false for URLs, for bare fragments
-// and for paths that leave root, lexically or through a symbolic link:
-// a document can't make the preview read files outside its worktree.
-func resolveLocal(root, doc, dest string) (path, fragment string, ok bool) {
-	if root == "" {
-		if doc == "" {
-			return "", "", false
-		}
-		root = filepath.Dir(doc)
-	}
+// and for paths that leave root: a document can't make the preview read
+// files outside its worktree. A symbolic link may still lead out of it,
+// which the file's machine tells (preview.stat).
+func resolveLocal(paths host.Paths, root, doc, dest string) (path, fragment string, ok bool) {
 	dest = strings.TrimSpace(dest)
 	if i := strings.IndexByte(dest, '#'); i >= 0 {
 		dest, fragment = dest[:i], dest[i+1:]
@@ -45,7 +42,7 @@ func resolveLocal(root, doc, dest string) (path, fragment string, ok bool) {
 	if i := strings.IndexByte(dest, '?'); i >= 0 {
 		dest = dest[:i]
 	}
-	if dest == "" || hasScheme(dest) || strings.HasPrefix(dest, "//") {
+	if root == "" || dest == "" || hasScheme(dest) || strings.HasPrefix(dest, "//") {
 		return "", "", false
 	}
 	if u, err := url.PathUnescape(dest); err == nil {
@@ -56,28 +53,11 @@ func resolveLocal(root, doc, dest string) (path, fragment string, ok bool) {
 	}
 	base := root
 	if !strings.HasPrefix(dest, "/") && doc != "" {
-		base = filepath.Dir(doc)
+		base = paths.Dir(doc)
 	}
-	path = filepath.Join(base, filepath.FromSlash(strings.TrimPrefix(dest, "/")))
-	if !inside(root, path) {
+	path = paths.Join(base, paths.FromSlash(strings.TrimPrefix(dest, "/")))
+	if _, ok := paths.Within(root, path); !ok {
 		return "", "", false
 	}
-	// A symbolic link inside the worktree may point out of it. Files that
-	// don't exist yet are judged by their path alone: they read nothing.
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		realRoot, err := filepath.EvalSymlinks(root)
-		if err != nil || !inside(realRoot, real) {
-			return "", "", false
-		}
-	}
 	return path, fragment, true
-}
-
-// inside reports whether path is root or lies below it.
-func inside(root, path string) bool {
-	rel, err := filepath.Rel(root, path)
-	if err != nil {
-		return false
-	}
-	return rel == "." || rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel)
 }

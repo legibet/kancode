@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/legibet/kancode/internal/host"
 )
 
 // backups returns the names of the backups in r's directory.
@@ -30,7 +32,7 @@ func backups(t *testing.T, r *Registry) []string {
 // quits or crashes, with its backups restored.
 func (e *env) restart() (*Registry, []*Document) {
 	e.t.Helper()
-	r := NewRegistry(e.post, e.r.backupDir)
+	r := NewRegistry(e.post, e.files, host.Paths{}, e.r.backupDir)
 	var docs []*Document
 	finished := false
 	r.Restore(func(ds []*Document, err error) {

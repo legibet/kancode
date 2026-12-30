@@ -137,7 +137,7 @@ func (w *Window) openKeybindings() {
 }
 
 // openUserFile opens a file of the user's settings, made with text the
-// first time.
+// first time. It is this computer's, whatever machine w's project is on.
 func (w *Window) openUserFile(p, text string) {
 	go func() {
 		err := os.MkdirAll(filepath.Dir(p), 0o777)
@@ -155,7 +155,7 @@ func (w *Window) openUserFile(p, text string) {
 				w.showError("Can't open "+filepath.Base(p), err)
 				return
 			}
-			w.session.Peek().openFile(p, openOptions{focus: true})
+			w.app.show(place{machine: w.app.local, dir: filepath.Dir(p), file: p}, 0)
 		})
 	}()
 }

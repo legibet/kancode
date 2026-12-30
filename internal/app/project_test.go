@@ -12,7 +12,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/document"
-	"github.com/legibet/kancode/internal/git"
+	"github.com/legibet/kancode/internal/host"
+	"github.com/legibet/kancode/internal/local"
 )
 
 // A session left while it still opens the documents of its tabs, as a
@@ -57,7 +58,7 @@ func TestShowLeftUnclaimed(t *testing.T) {
 		if err := os.WriteFile(*p, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		a.docs.Open(*p, func(doc *document.Document, err error) {
+		a.local.docs.Open(*p, func(doc *document.Document, err error) {
 			if err != nil {
 				t.Error(err)
 				return
@@ -65,10 +66,10 @@ func TestShowLeftUnclaimed(t *testing.T) {
 			*p = doc.Path().Peek()
 			doc.Buffer().Edit(editor.Edit{Text: "draft"})
 			doc.Touch()
-			a.unclaimed = append(a.unclaimed, doc)
+			a.local.unclaimed = append(a.local.unclaimed, doc)
 		})
 	}
-	wait(t, sess, func() bool { return len(a.unclaimed) == 3 })
+	wait(t, sess, func() bool { return len(a.local.unclaimed) == 3 })
 	w.saved = map[string]*savedSession{
 		filepath.Dir(inWorktree): {Groups: []savedGroup{{Tabs: []savedTab{{Path: inTab}}}}},
 	}
@@ -79,8 +80,8 @@ func TestShowLeftUnclaimed(t *testing.T) {
 	if !slices.Equal(shown, []string{loose}) {
 		t.Errorf("shown %q, want %q", shown, loose)
 	}
-	if len(a.unclaimed) != 2 {
-		t.Errorf("%d documents wait for their sessions, want 2", len(a.unclaimed))
+	if len(a.local.unclaimed) != 2 {
+		t.Errorf("%d documents wait for their sessions, want 2", len(a.local.unclaimed))
 	}
 }
 
@@ -100,7 +101,8 @@ func TestRecentProjects(t *testing.T) {
 		filepath.Join(src, "notes"):                 {Shown: filepath.Join(src, "notes"), Used: now.Add(-time.Hour)},
 		filepath.Join(home, "work", "mygo", ".git"): {Shown: filepath.Join(home, "work", "mygo"), Used: now.Add(-2 * time.Hour)},
 	}}}
-	w := &Window{app: a, root: filepath.Join(src, "kancode"), commonDir: filepath.Join(src, "kancode", ".git")}
+	a.local = &machine{Host: local.New(), app: a, local: true, home: ui.NewSignal(home)}
+	w := &Window{app: a, machine: a.local, root: filepath.Join(src, "kancode"), commonDir: filepath.Join(src, "kancode", ".git")}
 
 	got := a.recentProjects(w)
 	workDir := filepath.Join("~", "work")
@@ -142,7 +144,8 @@ func TestProjectDir(t *testing.T) {
 
 	check := func(name, key, shown, want string) {
 		t.Helper()
-		if got, ok := projectDir(key, shown); got != want || ok != (want != "") {
+		got, err := local.New().ProjectDir(t.Context(), key, shown)
+		if ok := err == nil; got != want || ok != (want != "") {
 			t.Errorf("%s: projectDir = %q, %v, want %q", name, got, ok, want)
 		}
 	}
@@ -173,15 +176,19 @@ func TestWindowShowing(t *testing.T) {
 	plainWin := &Window{root: "/work"}
 	siteWin := &Window{root: "/work/site"}
 	a := &App{windows: []*Window{{}, repoWin, plainWin, siteWin}} // the first has no project
-	lib := &git.Repo{Root: "/work/lib", CommonDir: "/work/lib/.git"}
+	a.local = &machine{Host: local.New(), app: a, local: true}
+	for _, w := range a.windows {
+		w.machine = a.local
+	}
+	lib := &host.Repo{Root: "/work/lib", CommonDir: "/work/lib/.git"}
 	for _, tc := range []struct {
 		name string
 		pl   place
 		want *Window
 	}{
-		{"linked worktree", place{dir: "/src/app-review", repo: &git.Repo{Root: "/src/app-review", CommonDir: "/src/app/.git"}}, repoWin},
-		{"file of a worktree", place{dir: "/src/app-review", repo: &git.Repo{Root: "/src/app-review", CommonDir: "/src/app/.git"}, file: "/src/app-review/main.go"}, repoWin},
-		{"other repository", place{dir: "/src/lib", repo: &git.Repo{Root: "/src/lib", CommonDir: "/src/lib/.git"}}, nil},
+		{"linked worktree", place{dir: "/src/app-review", repo: &host.Repo{Root: "/src/app-review", CommonDir: "/src/app/.git"}}, repoWin},
+		{"file of a worktree", place{dir: "/src/app-review", repo: &host.Repo{Root: "/src/app-review", CommonDir: "/src/app/.git"}, file: "/src/app-review/main.go"}, repoWin},
+		{"other repository", place{dir: "/src/lib", repo: &host.Repo{Root: "/src/lib", CommonDir: "/src/lib/.git"}}, nil},
 		{"plain directory", place{dir: "/work"}, plainWin},
 		{"folder inside it", place{dir: "/work/notes"}, nil},
 		{"repository inside it", place{dir: "/work/lib", repo: lib}, nil},
@@ -190,7 +197,7 @@ func TestWindowShowing(t *testing.T) {
 		{"file in a project inside it", place{dir: "/work/site/src", file: "/work/site/src/app.js"}, siteWin},
 		{"file elsewhere", place{dir: "/tmp", file: "/tmp/x.txt"}, nil},
 	} {
-		if got := a.windowShowing(tc.pl); got != tc.want {
+		if got := a.windowShowing(place{machine: a.local, dir: tc.pl.dir, repo: tc.pl.repo, file: tc.pl.file}); got != tc.want {
 			t.Errorf("%s: got window %p, want %p", tc.name, got, tc.want)
 		}
 	}

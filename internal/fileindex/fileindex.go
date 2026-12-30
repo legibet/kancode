@@ -66,6 +66,16 @@ type scan struct {
 	dirs []string
 }
 
+// Listing is the files under some directories of a worktree as they were
+// listed at one moment.
+type Listing struct {
+	// Dirs are the directories listed, relative to the root and separated
+	// by slashes, none inside another; "." alone for the whole worktree.
+	Dirs []string
+	// Paths are the files under them, as a Snapshot holds them.
+	Paths []string
+}
+
 // New returns an empty index of the worktree at root. Call Rescan with no
 // directories to fill it.
 func New(root string) *Index {
@@ -86,11 +96,11 @@ func (x *Index) Ready() <-chan struct{} { return x.ready }
 // suits the watcher's hints, which say only that something under a
 // directory changed. Scans may run concurrently: where two overlap, the
 // one that started later wins, whichever finishes first. When ctx is done
-// the scan stops and changes nothing.
-func (x *Index) Rescan(ctx context.Context, dirs ...string) error {
+// the scan stops and changes nothing. It returns what it listed.
+func (x *Index) Rescan(ctx context.Context, dirs ...string) (Listing, error) {
 	dirs, err := cleanDirs(dirs)
 	if err != nil {
-		return err
+		return Listing{}, err
 	}
 	x.mu.Lock()
 	x.seq++
@@ -107,7 +117,18 @@ func (x *Index) Rescan(ctx context.Context, dirs ...string) error {
 		x.apply(seq, dirs, paths)
 	}
 	x.forget()
-	return err
+	return Listing{Dirs: dirs, Paths: paths}, err
+}
+
+// Apply replaces the entries under l's directories with its files, as the
+// Rescan that returned l did to its index: an index given every listing
+// of another's scans, in their order, holds the same list.
+func (x *Index) Apply(l Listing) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.seq++
+	x.apply(x.seq, l.Dirs, l.Paths)
+	x.forget()
 }
 
 // cleanDirs cleans dirs and drops those inside others.

@@ -3,15 +3,13 @@ package app
 import (
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
 	"github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
-	"github.com/egoist/mygo/ui/editor"
 )
 
 // shell is one terminal of a session, in its panel or in an editor tab.
@@ -94,42 +92,61 @@ func (sess *Session) startShell() *shell {
 	return sh
 }
 
-// openShellLink opens the file a link of a terminal names (linkedFile).
-// It reports whether there is one; other links, as URLs, are the
+// openShellLink opens the file a link of a terminal names, at the line
+// after its name, once the machine has found it; nothing opens when there
+// is none. It reports whether the link is a path: others, as URLs, are the
 // system's to open.
 func (sess *Session) openShellLink(sh *shell, link string) bool {
+	if isURL(link) {
+		return false
+	}
 	// A shell that doesn't report its directory is taken to be where it
 	// started.
 	dir := sh.term.Dir()
 	if dir == "" {
 		dir = sess.root
 	}
-	file, at, ok := linkedFile(link, dir)
-	if ok {
-		sess.openFile(file, openOptions{at: at, focus: true})
+	path, ok := sess.machine.linkedPath(link, dir)
+	if !ok {
+		return true
 	}
-	return ok
+	go func() {
+		pl, err := sess.machine.locate(sess.ctx, path)
+		if err != nil || pl.file == "" {
+			return
+		}
+		sess.win.native.Update(func() {
+			if sess.ctx.Err() == nil {
+				sess.openFile(pl.file, openOptions{at: pl.at, focus: true})
+			}
+		})
+	}()
+	return true
 }
 
-// linkedFile finds the file a program in dir names by link, a path as it
-// printed it: from the home directory after ~, from dir when relative,
-// and at the line after its name (statAt). ok is false when no file is
-// there.
-func linkedFile(link, dir string) (file string, at *editor.Pos, ok bool) {
-	path := link
-	if rest, tilde := strings.CutPrefix(path, "~"); tilde && (rest == "" || os.IsPathSeparator(rest[0])) {
-		if home, err := os.UserHomeDir(); err == nil {
-			path = filepath.Join(home, rest)
-		}
+// urlScheme is the scheme a URL starts with; a single letter is a Windows
+// drive.
+var urlScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.-]+:`)
+
+// isURL reports whether a link of a terminal is a URL rather than a path,
+// by its text alone: "main.go:12" is a file and a line, not a scheme.
+func isURL(link string) bool {
+	name, _ := splitLineSuffix(link)
+	return urlScheme.MatchString(name)
+}
+
+// linkedPath returns the path a program in dir names by link, as it
+// printed it: from the home directory after ~, from dir when relative. ok
+// is false while the home directory isn't known.
+func (m *machine) linkedPath(link, dir string) (path string, ok bool) {
+	if rest, tilde := strings.CutPrefix(link, "~"); tilde && (rest == "" || strings.HasPrefix(m.paths.ToSlash(rest), "/")) {
+		home := m.home.Peek()
+		return m.paths.Join(home, rest), home != ""
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(dir, path)
+	if m.paths.IsAbs(link) {
+		return link, true
 	}
-	file, at, info, err := statAt(path)
-	if err != nil || info.IsDir() {
-		return "", nil, false
-	}
-	return file, at, true
+	return m.paths.Join(dir, link), true
 }
 
 // newShell starts a terminal in the panel and chooses it.

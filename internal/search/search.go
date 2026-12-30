@@ -54,9 +54,6 @@ type Options struct {
 	// root. A file is searched when it matches an Include pattern, or
 	// there are none, and no Exclude pattern.
 	Include, Exclude []string
-	// Overlay returns the text of an open document, which is searched
-	// instead of the file. It is called from several goroutines at once.
-	Overlay func(path string) (text string, ok bool)
 	// MaxResults caps the number of matches; MaxFileSize skips larger
 	// files. Zero means the defaults.
 	MaxResults  int
@@ -83,11 +80,7 @@ type Summary struct {
 // ctx is done first. Files that can't be read, binary files (a NUL byte in
 // the first 8 KiB) and files larger than MaxFileSize are skipped.
 func (m *Matcher) Search(ctx context.Context, opts Options, emit func(FileMatches)) (Summary, error) {
-	include, err := compileGlobs(opts.Include)
-	if err != nil {
-		return Summary{}, err
-	}
-	exclude, err := compileGlobs(opts.Exclude)
+	filter, err := CompileFilter(opts.Include, opts.Exclude)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -108,7 +101,7 @@ func (m *Matcher) Search(ctx context.Context, opts Options, emit func(FileMatche
 					return
 				}
 				p := opts.Paths[i]
-				if include != nil && !include.MatchString(p) || exclude != nil && exclude.MatchString(p) {
+				if !filter.Match(p) {
 					continue
 				}
 				text, ok := load(&opts, p, maxSize, &s)
@@ -149,15 +142,9 @@ func (m *Matcher) Search(ctx context.Context, opts Options, emit func(FileMatche
 
 var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
-// load returns the text of the file at p, read into s.buf, or of its
-// document; false when the file is to be skipped.
+// load returns the text of the file at p, read into s.buf; false when the
+// file is to be skipped.
 func load(opts *Options, p string, maxSize int64, s *scratch) ([]byte, bool) {
-	if opts.Overlay != nil {
-		if text, ok := opts.Overlay(p); ok {
-			s.buf = append(s.buf[:0], text...)
-			return s.buf, true
-		}
-	}
 	// O_NONBLOCK keeps opening a named pipe from waiting for a writer;
 	// it is then skipped as not a regular file.
 	f, err := os.OpenFile(filepath.Join(opts.Root, filepath.FromSlash(p)), os.O_RDONLY|syscall.O_NONBLOCK, 0)
@@ -183,6 +170,31 @@ func load(opts *Options, p string, maxSize int64, s *scratch) ([]byte, bool) {
 	}
 	// Documents drop the byte order mark, and positions must match them.
 	return bytes.TrimPrefix(text, utf8BOM), true
+}
+
+// Filter says which files a search looks in, by Options' Include and
+// Exclude patterns.
+type Filter struct {
+	include, exclude *regexp.Regexp
+}
+
+// CompileFilter compiles the patterns of a search's Include and Exclude.
+func CompileFilter(include, exclude []string) (*Filter, error) {
+	in, err := compileGlobs(include)
+	if err != nil {
+		return nil, err
+	}
+	ex, err := compileGlobs(exclude)
+	if err != nil {
+		return nil, err
+	}
+	return &Filter{in, ex}, nil
+}
+
+// Match reports whether the search looks in the file at path, relative
+// to the root and separated by slashes.
+func (f *Filter) Match(path string) bool {
+	return (f.include == nil || f.include.MatchString(path)) && (f.exclude == nil || !f.exclude.MatchString(path))
 }
 
 // compileGlobs compiles VS Code style glob patterns into one regexp, nil

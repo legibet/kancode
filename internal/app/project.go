@@ -5,15 +5,13 @@ import (
 	"fmt"
 	"log"
 	"maps"
-	"os"
-	"path/filepath"
-	"runtime"
 	"slices"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/legibet/kancode/internal/git"
+	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/keymap"
 )
 
@@ -53,12 +51,12 @@ func (w *Window) refreshWorktrees() {
 				case gone && !was:
 					// Its documents are saved only with Save As from now
 					// on, never recreating the worktree's directory.
-					w.app.docs.MarkRemoved(root)
+					w.machine.docs.MarkRemoved(root)
 				case !gone && was:
 					// Back, as a folder moved away and back: its documents
 					// save to their files again, and the session, shown,
 					// watches and reads it again.
-					w.app.docs.MarkRestored(root)
+					w.machine.docs.MarkRestored(root)
 					if w.session.Peek() == sess {
 						sess.rewatch()
 					}
@@ -71,11 +69,11 @@ func (w *Window) refreshWorktrees() {
 
 // switchTo shows the session of the worktree at root, making it the
 // first time; repo is the worktree's, or nil to find it.
-func (w *Window) switchTo(root string, repo *git.Repo) { w.switchThen(root, repo, nil) }
+func (w *Window) switchTo(root string, repo *host.Repo) { w.switchThen(root, repo, nil) }
 
 // switchThen shows the session of the worktree at root as switchTo does,
 // then runs then, if set, with it.
-func (w *Window) switchThen(root string, repo *git.Repo, then func(*Session)) {
+func (w *Window) switchThen(root string, repo *host.Repo, then func(*Session)) {
 	if then == nil {
 		then = func(*Session) {}
 	}
@@ -88,9 +86,9 @@ func (w *Window) switchThen(root string, repo *git.Repo, then func(*Session)) {
 		then(w.newSessionFor(repo))
 		return
 	}
-	gen := w.loadGen
+	gen, m := w.loadGen, w.machine
 	go func() {
-		repo, err := git.Open(context.Background(), root)
+		repo, err := m.OpenRepo(context.Background(), root)
 		if err != nil {
 			log.Printf("open worktree %s: %v", root, err)
 			return
@@ -112,7 +110,7 @@ func (w *Window) switchThen(root string, repo *git.Repo, then func(*Session)) {
 	}()
 }
 
-func (w *Window) newSessionFor(repo *git.Repo) *Session {
+func (w *Window) newSessionFor(repo *host.Repo) *Session {
 	sess := newSession(w, repo.Root, repo)
 	w.startSession(sess)
 	w.sessions[repo.Root] = sess
@@ -140,7 +138,7 @@ func (w *Window) title() string {
 		return "KanCode"
 	}
 	sess := w.session.Peek()
-	name := filepath.Base(w.mainRoot())
+	name := w.machine.paths.Base(w.mainRoot())
 	if sess.root != w.mainRoot() {
 		return name + " — " + sess.name
 	}
@@ -164,12 +162,13 @@ func (w *Window) mainRootIn(list []git.Worktree) string {
 	return w.root
 }
 
-// load shows a project in the window: the worktree of repo, or the plain
-// directory dir without one. The project the window showed, if any, is
+// load shows a project of the machine m in the window: the worktree of
+// repo, or the plain directory dir without one. The project the window
+// showed, if any, is
 // remembered and closed: its watches, Git commands, terminals and tabs.
 // What to do with its unsaved changes and terminals is settled before
 // (confirmLeave).
-func (w *Window) load(dir string, repo *git.Repo) {
+func (w *Window) load(m *machine, dir string, repo *host.Repo) {
 	// What was asked of the project before is done with: the switches on
 	// the way, the worktrees being opened or listed, the quick input's
 	// rows, whose preview, put back, isn't remembered.
@@ -183,6 +182,7 @@ func (w *Window) load(dir string, repo *git.Repo) {
 		w.used = time.Now()
 		w.app.remember(w)
 	}
+	w.machine = m
 	w.root, w.commonDir = dir, ""
 	if repo != nil {
 		w.root, w.commonDir = repo.Root, repo.CommonDir
@@ -224,14 +224,15 @@ func (w *Window) switchProject(path string, newWindow bool) {
 	current := func() bool { return gen == w.switchGen && !w.closed }
 	// Not counted among the paths on their way to a window (locateThen):
 	// it goes to this one, and with it.
+	m := a.local
 	go func() {
-		pl, err := locate(path)
+		pl, err := m.locate(context.Background(), path)
 		w.native.Update(func() {
 			if !current() {
 				return
 			}
 			if err != nil {
-				w.showError("Can't open "+filepath.Base(path), err)
+				w.showError("Can't open "+m.paths.Base(path), err)
 				return
 			}
 			// A project another window shows comes forward as it is, in
@@ -240,7 +241,7 @@ func (w *Window) switchProject(path string, newWindow bool) {
 				x.native.Focus()
 				return
 			}
-			w.confirmLeave(filepath.Base(pl.dir), current, func(keep bool) {
+			w.confirmLeave(m.paths.Base(pl.dir), current, func(keep bool) {
 				switch x := a.windowShowing(pl); {
 				case x != nil: // shown meanwhile, as from the command line
 					x.native.Focus()
@@ -349,9 +350,10 @@ func (a *App) recentProjects(w *Window) []recentProject {
 	})
 	list := make([]recentProject, 0, len(keys))
 	for _, key := range keys {
-		root := projectRoot(key)
+		m := a.local
+		root := m.projectRoot(key)
 		list = append(list, recentProject{key: key, path: a.state.Projects[key].Shown,
-			name: filepath.Base(root), dir: abbreviateHome(filepath.Dir(root))})
+			name: m.paths.Base(root), dir: m.abbreviateHome(m.paths.Dir(root))})
 	}
 	return list
 }
@@ -359,53 +361,11 @@ func (a *App) recentProjects(w *Window) []recentProject {
 // projectRoot returns the directory of the project of key: the main
 // worktree's of a repository, whose common directory is its .git, or the
 // plain directory, or the bare repository's directory.
-func projectRoot(key string) string {
-	if filepath.Base(key) == ".git" {
-		return filepath.Dir(key)
+func (m *machine) projectRoot(key string) string {
+	if m.paths.Base(key) == ".git" {
+		return m.paths.Dir(key)
 	}
 	return key
-}
-
-// projectDir returns the directory the project of key opens in: the
-// worktree it showed last, shown, or once that is gone the first of the
-// repository's still there, the main one unless it is bare; false when
-// the project is gone. It reads the disk and may run git: not on the main
-// thread.
-func projectDir(key, shown string) (string, bool) {
-	isDir := func(path string) bool {
-		fi, err := os.Stat(path)
-		return err == nil && fi.IsDir()
-	}
-	if isDir(shown) {
-		return shown, true
-	}
-	if !isDir(key) {
-		return "", false
-	}
-	list, err := (&git.Repo{CommonDir: key}).Worktrees(context.Background())
-	if err != nil {
-		log.Printf("git worktree list: %v", err)
-		return "", false
-	}
-	for _, wt := range list {
-		if !wt.Bare && isDir(wt.Path) {
-			return wt.Path, true
-		}
-	}
-	return "", false
-}
-
-// abbreviateHome writes the user's home directory in path as ~, as VS
-// Code does; not on Windows, whose paths don't know ~.
-func abbreviateHome(path string) string {
-	home, err := os.UserHomeDir()
-	if runtime.GOOS == "windows" || err != nil || home == "" {
-		return path
-	}
-	if rel, err := filepath.Rel(home, path); err == nil && filepath.IsLocal(rel) {
-		return filepath.Join("~", rel)
-	}
-	return path
 }
 
 // openRecent lists the projects used lately to switch to, as VS Code's
@@ -469,10 +429,11 @@ func (w *Window) openRecent() {
 				return
 			}
 			// Reading folders may wait on a disk asleep or a network.
+			m := w.app.local
 			go func() {
 				there := []recentProject{}
 				for _, p := range all {
-					if dir, ok := projectDir(p.key, p.path); ok {
+					if dir, err := m.ProjectDir(context.Background(), p.key, p.path); err == nil {
 						p.path = dir
 						there = append(there, p)
 					}

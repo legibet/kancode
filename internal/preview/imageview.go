@@ -5,36 +5,61 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"io/fs"
 	"math"
-	"path/filepath"
 	"strings"
 	"sync"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/legibet/kancode/internal/host"
 )
 
-// Image is an image a viewer shows: a file, or a version of one that Git
-// keeps.
+// Image is an image a viewer shows: a file (ImageFile), or a version of
+// one that Git keeps.
 type Image struct {
-	// Name is its file's name, whose extension tells an SVG.
+	// Name is its file's name or path, whose extension tells an SVG.
 	Name string
 	// Key names its content: the viewers decode an image once for all
 	// that show the same key, as "git:" and a blob's hash.
 	Key string
 	// Load reads its bytes, on a goroutine of its own.
 	Load func() ([]byte, error)
+	// files is the machine of a file's image, which its key is of.
+	files host.Files
 }
 
-// ImageFile returns the image in the file at path, keyed by its size and
-// modification time: the app makes it again as the file changes, and the
-// viewer shows the new picture.
-func ImageFile(path string) Image {
-	key, err := fileKey(path)
-	if err != nil {
-		key = path
+// ImageFile returns the image in the file info describes, as files, its
+// machine, just told: keyed by its size and modification time, so that
+// the viewer shows the new picture when the app makes it again of a file
+// that changed. Its bytes are read as it is first shown.
+func ImageFile(ctx context.Context, files host.Files, info host.FileInfo) Image {
+	// Every view of the image waits for one read, which outlasts the view
+	// that asked first.
+	ctx = context.WithoutCancel(ctx)
+	return Image{
+		Name:  info.Path,
+		Key:   fmt.Sprintf("file:%s\x00%d\x00%d", info.Path, info.Size, info.ModTime.UnixNano()),
+		files: files,
+		Load: func() ([]byte, error) {
+			switch {
+			case !info.Regular:
+				return nil, host.ErrNotRegular
+			case info.Size > maxFileSize:
+				return nil, fmt.Errorf("the file is too large to show (%d MB)", info.Size>>20)
+			}
+			f, err := files.ReadFile(ctx, info.Path, host.Hash{})
+			if err != nil {
+				return nil, err
+			}
+			// A symlink put in its place since would read another file, maybe
+			// one a Markdown document may not show.
+			if !f.Exists || f.Path != info.Path {
+				return nil, fs.ErrNotExist
+			}
+			return f.Data, nil
+		},
 	}
-	return Image{Name: filepath.Base(path), Key: "file:" + key, Load: func() ([]byte, error) { return readImageFile(path) }}
 }
 
 // ImageViewerOptions are what an image viewer tells the app.
@@ -47,10 +72,17 @@ type ImageViewerOptions struct {
 // ImageViewer shows an image to zoom and move about: fitted to its view
 // at first, zoomed with the toolbar, ⌘+ and ⌘-, ⌘ and the wheel, or a
 // pinch, and moved by dragging it or scrolling. Read in a binding, img
-// follows the image the app gives, as a file changing on disk.
+// follows the image the app gives, as a file changing on disk; the zero
+// Image, one the app is still asking about, shows nothing.
 func ImageViewer(img func() Image, o ImageViewerOptions) ui.Element {
 	z := newZoom()
-	pic := loadPicture(func() *Image { im := img(); return &im })
+	pic := loadPicture(func() *Image {
+		im := img()
+		if im.Key == "" {
+			return nil
+		}
+		return &im
+	})
 	root := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Palette.Background))
 	root.Children(func() {
 		z.toolbar(func() {
@@ -120,7 +152,7 @@ func loadPicture(img func() *Image) *ui.Async[*shownPicture] {
 		if im == nil {
 			return &shownPicture{}, nil
 		}
-		pic, err := pictures.load(im.Key+"\x00"+itoa(viewerSide), im.Name, viewerSide, im.Load)
+		pic, err := pictures.load(*im, viewerSide)
 		return &shownPicture{pic: pic, err: err}, nil
 	}, func(a, b *Image) bool {
 		return a == nil && b == nil || a != nil && b != nil && a.Key == b.Key

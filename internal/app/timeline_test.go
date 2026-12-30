@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/document"
 	"github.com/legibet/kancode/internal/git"
+	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/localhistory"
 )
 
@@ -284,7 +285,7 @@ func TestTimelineHeaderHitArea(t *testing.T) {
 // debounce. Queries start but never finish here, as no main loop runs.
 func TestTimelineReopenKeepsRows(t *testing.T) {
 	sess := testSession(t)
-	sess.repo = &git.Repo{Root: sess.root}
+	sess.repo = &host.Repo{Root: sess.root, Git: &git.Repo{Root: sess.root}}
 	sess.status.Set(&git.Status{Branch: git.BranchState{OID: "head1"}})
 	g := sess.groups.Peek()[0]
 	imageTabs(sess, g, "a", "b")
@@ -361,7 +362,7 @@ func TestTimelineReopenKeepsRows(t *testing.T) {
 // empty history, and that its row reads it again.
 func TestTimelineReadErrors(t *testing.T) {
 	sess := testSession(t)
-	sess.repo = &git.Repo{Root: sess.root}
+	sess.repo = &host.Repo{Root: sess.root, Git: &git.Repo{Root: sess.root}}
 	sess.status.Set(&git.Status{Branch: git.BranchState{OID: "head1"}})
 	tl := sess.timeline
 	tt := ui.NewTester(func() {
@@ -424,9 +425,9 @@ func TestTimelineReadErrors(t *testing.T) {
 func TestLocalHistorySaveReloadRestoreFlow(t *testing.T) {
 	sess := testSession(t)
 	histDir := t.TempDir()
-	sess.win.app.history = localhistory.New(histDir, true, nil)
-	sess.win.app.docs.SetOnSave(localhistory.MaxFileSize, sess.win.app.onDocumentSaved)
-	sess.win.app.docs.SetOnMove(sess.win.app.history.Move)
+	sess.machine.history = localhistory.New(histDir, true, nil)
+	sess.machine.docs.SetOnSave(localhistory.MaxFileSize, sess.machine.onDocumentSaved)
+	sess.machine.docs.SetOnMove(sess.machine.history.Move)
 
 	doc := openDoc(t, sess, "app.go", "v0\n")
 	defer doc.Release()
@@ -443,7 +444,7 @@ func TestLocalHistorySaveReloadRestoreFlow(t *testing.T) {
 		saved = true
 	})
 	wait(t, sess, func() bool { return saved })
-	sess.win.app.history.Flush()
+	sess.machine.history.Flush()
 
 	// External write produces v2, KanCode reloads (clearing Undo).
 	if err := os.WriteFile(p, []byte("v2_external\n"), 0o644); err != nil {
@@ -466,9 +467,9 @@ func TestLocalHistorySaveReloadRestoreFlow(t *testing.T) {
 		saved = true
 	})
 	wait(t, sess, func() bool { return saved })
-	sess.win.app.history.Flush()
+	sess.machine.history.Flush()
 
-	entries, err := sess.win.app.history.Entries(p)
+	entries, err := sess.machine.history.Entries(p)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -476,7 +477,7 @@ func TestLocalHistorySaveReloadRestoreFlow(t *testing.T) {
 		t.Fatalf("got %d entries, want 4: %+v", len(entries), entries)
 	}
 	// Entries: [Saved(v3), BeforeSave(v2_external), Saved(v1), BeforeSave(v0)]
-	rawExternal, _, err := sess.win.app.history.Read(p, entries[1].ID)
+	rawExternal, _, err := sess.machine.history.Read(p, entries[1].ID)
 	if err != nil || string(rawExternal) != "v2_external\n" {
 		t.Fatalf("Before Save entry = %q, %v", rawExternal, err)
 	}
@@ -493,7 +494,7 @@ func TestLocalHistorySaveReloadRestoreFlow(t *testing.T) {
 		saved = true
 	})
 	wait(t, sess, func() bool { return saved })
-	sess.win.app.history.Flush()
+	sess.machine.history.Flush()
 
 	if disk, err := os.ReadFile(p); err != nil || string(disk) != "v2_external\n" {
 		t.Fatalf("disk after restore = %q, %v", disk, err)
@@ -502,7 +503,7 @@ func TestLocalHistorySaveReloadRestoreFlow(t *testing.T) {
 	if !doc.Buffer().Undo() || doc.Buffer().String() != "v3_user\n" {
 		t.Fatalf("undo after restore = %q", doc.Buffer().String())
 	}
-	entries, _ = sess.win.app.history.Entries(p)
+	entries, _ = sess.machine.history.Entries(p)
 	if len(entries) != 5 || entries[0].Source != localhistory.SourceRestore {
 		t.Fatalf("expected File Restored entry at head: %+v", entries)
 	}

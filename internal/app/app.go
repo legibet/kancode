@@ -19,10 +19,8 @@ import (
 	"github.com/egoist/mygo/plugins/updater"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
-	"github.com/legibet/kancode/internal/document"
-	"github.com/legibet/kancode/internal/git"
+	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/keymap"
-	"github.com/legibet/kancode/internal/localhistory"
 	"github.com/legibet/kancode/internal/preview"
 	"github.com/legibet/kancode/internal/settings"
 )
@@ -45,17 +43,12 @@ type App struct {
 	// before it was ready.
 	launchFiles []string
 
-	docs                *document.Registry
-	history             *localhistory.Store
+	// local is this computer, the machine of the projects on its disks
+	// and of KanCode's own files.
+	local               *machine
 	localHistoryEnabled *ui.Signal[bool]
 	timelineHideLocal   *ui.Signal[bool]
 	timelineHideGit     *ui.Signal[bool]
-	restored            bool     // the Hot Exit backups are back
-	afterRestore        []func() // what waits for them
-	// unclaimed are documents with unsaved changes for the sessions of
-	// their files to show: those Hot Exit restored, and those a
-	// replacement could not save as its window closed.
-	unclaimed []*document.Document
 
 	state     *savedState
 	saveTimer *time.Timer // of saveSoon
@@ -77,9 +70,6 @@ func Run() {
 		return // the running instance opens what was asked
 	}
 	mygo.Use(updater.New(updater.Options{Language: "en"}))
-	// Started from Finder, the login shell's PATH takes a moment to read,
-	// and git is checked once it is: both while the app starts.
-	go func() { _, _ = gitVersion() }()
 	km, problems, stamp := loadKeymap()
 	set, setProblems, setStamp := loadSettings()
 	a := &App{keymap: km, keymapStamp: stamp, keymapProblems: problems,
@@ -88,10 +78,7 @@ func Run() {
 	a.localHistoryEnabled = ui.NewSignal(a.settings.LocalHistoryEnabled)
 	a.timelineHideLocal = ui.NewSignal(a.state.TimelineHideLocal)
 	a.timelineHideGit = ui.NewSignal(a.state.TimelineHideGit)
-	a.history = localhistory.New(historyDir(), a.settings.LocalHistoryEnabled, a.onHistoryChanged)
-	a.docs = document.NewRegistry(a.post, userFile("Backups"))
-	a.docs.SetOnSave(localhistory.MaxFileSize, a.onDocumentSaved)
-	a.docs.SetOnMove(a.history.Move)
+	a.local = newLocalMachine(a)
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		a.openArgs(args, workingDir)
 	})
@@ -121,8 +108,12 @@ func Run() {
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) {
 		a.quitting = true
 		a.saveState()
-		a.history.Flush()
-		if err := a.docs.Flush(); err != nil {
+		var errs []error
+		for _, m := range a.machines() {
+			m.history.Flush()
+			errs = append(errs, m.docs.Flush())
+		}
+		if err := errors.Join(errs...); err != nil {
 			log.Printf("back up documents: %v", err)
 			// The windows close without asking, as their changes are
 			// backed up: those that aren't would be lost unseen.
@@ -141,8 +132,10 @@ func Run() {
 	mygo.App.OnQuit(func() { terminal.WaitClosed(3 * time.Second) })
 	mygo.App.WhenReady(func() {
 		a.installMenu()
-		a.restoreBackups()
-		a.history.PruneAsync()
+		for _, m := range a.machines() {
+			m.restoreBackups()
+			m.history.PruneAsync()
+		}
 		// The windows open as the app last quit, each where it was, and
 		// what the command line asks for; with none of them, the projects
 		// used lately to choose from.
@@ -151,7 +144,7 @@ func Run() {
 		a.restoring = map[string]int{}
 		for _, o := range a.state.Windows {
 			if o.Session != nil {
-				a.newEmptyWindow(o.Slot, o.Session)
+				a.newEmptyWindow(a.local, o.Slot, o.Session)
 			} else if sp := a.state.Projects[o.Project]; sp != nil {
 				paths = append(paths, opening{o.Slot, o.Project, sp.Shown})
 				a.restoring[o.Project] = o.Slot
@@ -229,14 +222,18 @@ func argPaths(args []string, workingDir string) []string {
 	return paths
 }
 
-// place is where a path opens: a project's directory, the repository of
-// its worktree (nil for a plain directory), and the file to show there,
-// at a line when at is set.
+// machines returns the machines the app has projects on.
+func (a *App) machines() []*machine { return []*machine{a.local} }
+
+// place is where a path opens: a project's directory on its machine, the
+// repository of its worktree (nil for a plain directory), and the file
+// to show there, at a line when at is set.
 type place struct {
-	dir  string
-	repo *git.Repo
-	file string
-	at   *editor.Pos
+	machine *machine
+	dir     string
+	repo    *host.Repo
+	file    string
+	at      *editor.Pos
 }
 
 // key returns what the state knows pl's project by, as projectKey.
@@ -247,48 +244,25 @@ func (pl place) key() string {
 	return pl.dir
 }
 
-// statAt stats path. A file that isn't there by a name ending in a line,
-// as compilers name a place ("main.go:12:3"), is that file at that line,
-// read as Quick Open reads it.
-func statAt(path string) (string, *editor.Pos, fs.FileInfo, error) {
-	info, err := os.Stat(path)
-	if err != nil {
+// locate finds the place of path on the machine, a directory or a file
+// (host.Host.Locate). A file that isn't there by a name ending in a
+// line, as compilers name a place ("main.go:12:3"), is that file at that
+// line, read as Quick Open reads it. It asks the machine: not on the
+// main thread.
+func (m *machine) locate(ctx context.Context, path string) (place, error) {
+	pl, err := m.Locate(ctx, path)
+	var at *editor.Pos
+	if errors.Is(err, fs.ErrNotExist) {
 		if p, pos := splitLineSuffix(path); pos != nil {
-			if fi, ferr := os.Stat(p); ferr == nil && !fi.IsDir() {
-				return p, pos, fi, nil
+			if fpl, ferr := m.Locate(ctx, p); ferr == nil && fpl.File != "" {
+				pl, at, err = fpl, pos, nil
 			}
 		}
 	}
-	return path, nil, info, err
-}
-
-// locate finds the place of path, a directory or a file, at the line its
-// name ends in (statAt). A directory in a Git worktree is the worktree.
-// It reads the disk and runs git: not on the main thread.
-func locate(path string) (place, error) {
-	path, at, info, err := statAt(path)
 	if err != nil {
 		return place{}, err
 	}
-	pl := place{dir: path, at: at}
-	if !info.IsDir() {
-		pl.dir, pl.file = filepath.Dir(path), path
-	}
-	if real, err := filepath.EvalSymlinks(pl.dir); err == nil {
-		pl.dir = real
-	}
-	// Without a git KanCode can use, every folder opens as a plain one,
-	// whose Git panel says why.
-	if _, err := gitVersion(); err == nil {
-		repo, err := git.Open(context.Background(), pl.dir)
-		if err != nil && !errors.Is(err, git.ErrNotRepository) {
-			log.Printf("git: %v", err)
-		}
-		if repo != nil {
-			pl.dir, pl.repo = repo.Root, repo
-		}
-	}
-	return pl, nil
+	return place{machine: m, dir: pl.Dir, repo: pl.Repo, file: pl.File, at: at}, nil
 }
 
 // locateThen locates the path of o and runs then with its place, on the
@@ -297,14 +271,15 @@ func locate(path string) (place, error) {
 // on their way to a window (windowless).
 func (a *App) locateThen(o opening, then func(place, error)) {
 	a.opening++
+	m := a.local
 	go func() {
 		path := o.path
 		if o.project != "" {
-			if dir, ok := projectDir(o.project, path); ok {
+			if dir, err := m.ProjectDir(context.Background(), o.project, path); err == nil {
 				path = dir
 			}
 		}
-		pl, err := locate(path)
+		pl, err := m.locate(context.Background(), path)
 		mygo.RunOnMain(func() {
 			a.opening--
 			then(pl, err)
@@ -396,16 +371,16 @@ func (a *App) openFolder() {
 // openEmpty opens a window without a project, listing the projects used
 // lately to choose from: what the app shows with nothing to open.
 func (a *App) openEmpty() {
-	w := a.newEmptyWindow(0, nil)
+	w := a.newEmptyWindow(a.local, 0, nil)
 	w.native.Focus()
 	w.openRecent()
 }
 
-// newEmptyWindow opens a window without a project, numbered slot when it
-// is set, with the tabs of saved when it is set, as a window the app
-// restores.
-func (a *App) newEmptyWindow(slot int, saved *savedSession) *Window {
-	w := newWindow(a, slot)
+// newEmptyWindow opens a window without a project, for files of the
+// machine m, numbered slot when it is set, with the tabs of saved when
+// it is set, as a window the app restores.
+func (a *App) newEmptyWindow(m *machine, slot int, saved *savedSession) *Window {
+	w := newWindow(a, m, slot)
 	if saved != nil {
 		w.saved = map[string]*savedSession{"": saved}
 	}
@@ -419,14 +394,14 @@ func (a *App) newEmptyWindow(slot int, saved *savedSession) *Window {
 // innermost plain directory holding it.
 func (a *App) windowShowing(pl place) *Window {
 	var holding *Window
-	for _, w := range a.windows {
+	for _, w := range pl.machine.windows() {
 		switch {
 		case pl.repo != nil && w.commonDir == pl.repo.CommonDir:
 			return w
 		case w.root == "" || w.commonDir != "":
 		case pl.repo == nil && w.root == pl.dir:
 			return w
-		case pl.file != "" && within(w.root, pl.dir) && (holding == nil || len(w.root) > len(holding.root)):
+		case pl.file != "" && pl.machine.within(w.root, pl.dir) && (holding == nil || len(w.root) > len(holding.root)):
 			holding = w
 		}
 	}
@@ -435,7 +410,8 @@ func (a *App) windowShowing(pl place) *Window {
 
 // show shows pl in the window showing its project, focused. A file opens
 // no project: one no project open holds goes beside what the window used
-// last shows, or with no window to a new one without a project. A
+// last shows, if that is of its machine, else a window that is, or with
+// none to a new one without a project. A
 // project no window shows opens in the window used last if it is empty,
 // else in a new one, numbered slot when it is set.
 func (a *App) show(pl place, slot int) {
@@ -450,8 +426,13 @@ func (a *App) show(pl place, slot int) {
 			w.switchTo(pl.repo.Root, pl.repo)
 		}
 	case pl.file != "":
-		if w = last; w == nil {
-			w = a.newEmptyWindow(0, nil)
+		// A window shows the files of one machine: its project's.
+		if w = last; w == nil || w.machine != pl.machine {
+			if ws := pl.machine.windows(); len(ws) > 0 {
+				w = ws[len(ws)-1]
+			} else {
+				w = a.newEmptyWindow(pl.machine, 0, nil)
+			}
 		}
 	case restored && !slices.Contains(slices.Collect(maps.Values(a.restoring)), slot):
 		// The command line opened the project in its window's place as
@@ -467,9 +448,9 @@ func (a *App) show(pl place, slot int) {
 				slot = s
 				delete(a.restoring, pl.key())
 			}
-			w = newWindow(a, slot)
+			w = newWindow(a, pl.machine, slot)
 		}
-		w.load(pl.dir, pl.repo)
+		w.load(pl.machine, pl.dir, pl.repo)
 		// Restored, not used: the project keeps its place among those
 		// used lately.
 		if sp := a.state.Projects[pl.key()]; restored && sp != nil {
@@ -481,7 +462,7 @@ func (a *App) show(pl place, slot int) {
 
 // showIn shows pl in w in place of its project.
 func (a *App) showIn(w *Window, pl place) {
-	w.load(pl.dir, pl.repo)
+	w.load(pl.machine, pl.dir, pl.repo)
 	a.reveal(w, pl)
 }
 
@@ -511,12 +492,6 @@ func (a *App) freeSlot() int {
 		n++
 	}
 	return n
-}
-
-// within reports whether path is dir or inside it.
-func within(dir, path string) bool {
-	rel, err := filepath.Rel(dir, path)
-	return err == nil && filepath.IsLocal(rel) || rel == "."
 }
 
 func (a *App) windowClosed(w *Window) {

@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -21,11 +20,17 @@ func (sess *Session) pickBranch() {
 		return
 	}
 	var refs *git.Refs
+	var list func() // lists the latest query's rows
+	reading := false
 	sess.win.quick.pick(&quickMode{
 		placeholder: "Select a branch to switch to, or type a name to create one",
 		icon:        icGitBranch,
 		items: func(query string, done func([]quickItem)) {
-			list := func() {
+			list = func() {
+				if refs == nil {
+					done(nil)
+					return
+				}
 				var items []quickItem
 				exists := false
 				var branches []quickItem
@@ -37,7 +42,7 @@ func (sess *Session) pickBranch() {
 					case r.Worktree == sess.root:
 						desc = "current"
 					case r.Worktree != "":
-						desc = "in worktree " + filepath.Base(r.Worktree)
+						desc = "in worktree " + sess.machine.paths.Base(r.Worktree)
 					}
 					wt := r.Worktree
 					branches = append(branches, quickItem{key: r.Name, label: name, desc: desc, icon: icGitBranch,
@@ -67,14 +72,17 @@ func (sess *Session) pickBranch() {
 				list()
 				return
 			}
+			if reading {
+				return // the read under way lists them
+			}
+			reading = true
 			go func() {
 				r, err := sess.repo.Refs(sess.ctx)
 				sess.win.native.Update(func() {
-					if err != nil {
-						done(nil)
-						return
+					reading = false
+					if err == nil {
+						refs = r
 					}
-					refs = r
 					list()
 				})
 			}()

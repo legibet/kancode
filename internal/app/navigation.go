@@ -192,9 +192,9 @@ func (sess *Session) navigate(dir int) {
 	h.opened++
 	id := h.opened
 	h.opening = id
-	a := sess.win.app
-	a.whenRestored(func() {
-		a.docs.Open(p.path, func(doc *document.Document, err error) {
+	m := sess.machine
+	m.whenRestored(func() {
+		m.docs.Open(p.path, func(doc *document.Document, err error) {
 			if h.opening != id {
 				if err == nil {
 					doc.Release()

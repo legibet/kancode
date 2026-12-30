@@ -22,47 +22,80 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown/parser"
+	"github.com/legibet/kancode/internal/host"
 )
 
 func TestResolveLocal(t *testing.T) {
-	root := t.TempDir()
-	outside := t.TempDir()
-	doc := filepath.Join(root, "docs", "guide.md")
-	os.MkdirAll(filepath.Join(root, "docs"), 0o755)
-	os.WriteFile(filepath.Join(outside, "secret.png"), []byte("x"), 0o644)
-	os.Symlink(outside, filepath.Join(root, "docs", "link"))
-
+	const root, doc = "/work", "/work/docs/guide.md"
 	cases := []struct {
 		dest, path, frag string
 		ok               bool
 	}{
-		{"img/a.png", "docs/img/a.png", "", true},
-		{"./a.md#install", "docs/a.md", "install", true},
-		{"/README.md", "README.md", "", true},
-		{"../README.md?raw=1", "README.md", "", true},
-		{"my%20file.png", "docs/my file.png", "", true},
+		{"img/a.png", "/work/docs/img/a.png", "", true},
+		{"./a.md#install", "/work/docs/a.md", "install", true},
+		{"/README.md", "/work/README.md", "", true},
+		{"../README.md?raw=1", "/work/README.md", "", true},
+		{"my%20file.png", "/work/docs/my file.png", "", true},
+		{`a\b.png`, `/work/docs/a\b.png`, "", true},
 		{"../../etc/passwd", "", "", false},
+		{"../../workshop/a.png", "", "", false},
 		{"/../x", "", "", false},
-		{"link/secret.png", "", "", false},
 		{"https://example.com/a.png", "", "", false},
 		{"//example.com/a.png", "", "", false},
 		{"file:///etc/passwd", "", "", false},
 		{"#heading", "", "", false},
 	}
 	for _, c := range cases {
-		path, frag, ok := resolveLocal(root, doc, c.dest)
-		if ok != c.ok {
-			t.Errorf("%q: ok = %v", c.dest, ok)
-			continue
-		}
-		if ok && (path != filepath.Join(root, c.path) || frag != c.frag) {
-			t.Errorf("%q: got %q #%q", c.dest, path, frag)
+		path, frag, ok := resolveLocal(host.POSIX, root, doc, c.dest)
+		if ok != c.ok || path != c.path || frag != c.frag {
+			t.Errorf("%q: got %q #%q, %v", c.dest, path, frag, ok)
 		}
 	}
-	// Without a root, the document's directory is one.
-	if _, _, ok := resolveLocal("", doc, "../README.md"); ok {
-		t.Error("left the document's directory without a root")
+	// An untitled document has no directory to resolve in.
+	if _, _, ok := resolveLocal(host.POSIX, "", "", "a.png"); ok {
+		t.Error("resolved a path of an untitled document")
 	}
+}
+
+// diskFiles is a machine whose files are this one's, counting what is
+// asked of it.
+type diskFiles struct {
+	host.Files
+	stats, reads atomic.Int32
+}
+
+func (d *diskFiles) Stat(_ context.Context, path string) (host.FileInfo, error) {
+	d.stats.Add(1)
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return host.FileInfo{}, err
+	}
+	fi, err := os.Stat(real)
+	if err != nil {
+		return host.FileInfo{}, err
+	}
+	return host.FileInfo{Path: real, Dir: fi.IsDir(), Regular: fi.Mode().IsRegular(), Size: fi.Size(), ModTime: fi.ModTime()}, nil
+}
+
+func (d *diskFiles) ReadFile(_ context.Context, path string, _ host.Hash) (host.File, error) {
+	d.reads.Add(1)
+	real, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return host.File{}, err
+	}
+	data, err := os.ReadFile(real)
+	return host.File{Path: real, Exists: err == nil, Data: data, Size: int64(len(data))}, err
+}
+
+// tempDir returns a temporary directory by its identity: macOS keeps
+// them behind a symlink.
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
 }
 
 const readme = `---
@@ -333,23 +366,27 @@ func pngBytes(w, h int) []byte {
 func TestPictureCache(t *testing.T) {
 	c := newPictureCache(10 * 10 * 4 * 2)
 	var reads atomic.Int32
-	read := func(data []byte) func() ([]byte, error) {
-		return func() ([]byte, error) { reads.Add(1); return data, nil }
+	img := func(key string) Image {
+		return Image{Name: key + ".png", Key: key, Load: func() ([]byte, error) { reads.Add(1); return pngBytes(10, 10), nil }}
 	}
-	p, err := c.load("a", "a.png", 4096, read(pngBytes(10, 10)))
+	kept := func(key string) bool {
+		_, ok := c.get(pictureKey{key: key, side: 4096})
+		return ok
+	}
+	p, err := c.load(img("a"), 4096)
 	if err != nil || p.w != 10 || p.format != "PNG" {
 		t.Fatalf("picture = %+v, %v", p, err)
 	}
-	c.load("a", "a.png", 4096, read(pngBytes(10, 10)))
+	c.load(img("a"), 4096)
 	if reads.Load() != 1 {
 		t.Error("a kept picture was read again")
 	}
-	c.load("b", "b.png", 4096, read(pngBytes(10, 10)))
-	c.load("c", "c.png", 4096, read(pngBytes(10, 10)))
-	if _, ok := c.get("a"); ok {
+	c.load(img("b"), 4096)
+	c.load(img("c"), 4096)
+	if kept("a") {
 		t.Error("the cache holds more than its limit")
 	}
-	if _, ok := c.get("c"); !ok {
+	if !kept("c") {
 		t.Error("the newest picture is gone")
 	}
 	svg, err := decodePicture("x.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="8" height="4"><foreignObject/></svg>`), 4096)
@@ -358,6 +395,52 @@ func TestPictureCache(t *testing.T) {
 	}
 	if _, err := decodePicture("x.png", []byte("not an image"), 4096); err == nil {
 		t.Error("garbage decoded")
+	}
+}
+
+func TestImageFile(t *testing.T) {
+	c := newPictureCache(1 << 20)
+	path := filepath.Join(tempDir(t), "a.png")
+	os.WriteFile(path, pngBytes(10, 10), 0o644)
+	here, there := &diskFiles{}, &diskFiles{}
+	image := func(files host.Files) Image {
+		t.Helper()
+		info, err := files.Stat(t.Context(), path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ImageFile(t.Context(), files, info)
+	}
+	for range 2 {
+		if p, err := c.load(image(here), 4096); err != nil || p.w != 10 {
+			t.Fatalf("picture = %+v, %v", p, err)
+		}
+	}
+	if n := here.reads.Load(); n != 1 {
+		t.Errorf("read an unchanged file %d times", n)
+	}
+	// Another machine's file is another, the same as its path, size and
+	// time may be.
+	if _, err := c.load(image(there), 4096); err != nil || there.reads.Load() != 1 {
+		t.Errorf("the other machine's file was read %d times, %v", there.reads.Load(), err)
+	}
+	old := image(here)
+	os.WriteFile(path, pngBytes(20, 10), 0o644)
+	if image(here).Key == old.Key {
+		t.Error("a changed file keeps its key")
+	}
+
+	reads := here.reads.Load()
+	for _, info := range []host.FileInfo{
+		{Path: path, Regular: true, Size: maxFileSize + 1},
+		{Path: filepath.Dir(path), Dir: true},
+	} {
+		if _, err := ImageFile(t.Context(), here, info).Load(); err == nil {
+			t.Errorf("read %+v", info)
+		}
+	}
+	if here.reads.Load() != reads {
+		t.Error("asked for the content of what doesn't show")
 	}
 }
 
@@ -378,15 +461,19 @@ func waitFor(t *testing.T, tt *ui.Tester, what string, cond func() bool) {
 func TestMarkdownPreview(t *testing.T) {
 	// No web page in tests: diagrams and math render as their sources.
 	renderer = newRenderService(func() (renderPage, error) { return nil, errors.New("no page in tests") })
-	root := t.TempDir()
+	root, outside := tempDir(t), tempDir(t)
 	path := filepath.Join(root, "README.md")
 	os.WriteFile(filepath.Join(root, "logo.png"), pngBytes(4, 3), 0o644)
+	os.WriteFile(filepath.Join(outside, "secret.md"), nil, 0o644)
+	if err := os.Symlink(outside, filepath.Join(root, "link")); err != nil {
+		t.Skip(err)
+	}
 	buf := editor.NewBuffer(readme)
 	version := ui.NewSignal(buf.Version())
 	var opened []string
 	var md *MarkdownPreview
 	tt := ui.NewTester(func() {
-		md = Markdown(MarkdownSource{Buffer: buf, Version: version.Get, Path: path, Root: root},
+		md = Markdown(MarkdownSource{Buffer: buf, Version: version.Get, Files: &diskFiles{}, Path: path, Root: root},
 			MarkdownOptions{OnOpen: func(p, frag string) { opened = append(opened, p+"#"+frag) }})
 		md.Style(s.Width(s.Fill), s.Height(s.Fill))
 	}, 800, 2400)
@@ -420,9 +507,13 @@ func TestMarkdownPreview(t *testing.T) {
 		t.Error("the details closed with an edit before them")
 	}
 
-	// Links: to a file of the worktree, the web, outside the worktree.
-	md.pv.follow("docs/guide.md#install")
+	// Links: outside the worktree, by their path or through a symbolic
+	// link, to a file of it, even one not there, and to the web.
 	md.pv.follow("../../outside.md")
+	md.pv.follow("link/secret.md")
+	time.Sleep(20 * time.Millisecond)
+	md.pv.follow("docs/guide.md#install")
+	waitFor(t, tt, "the link", func() bool { return len(opened) > 0 })
 	if want := filepath.Join(root, "docs", "guide.md") + "#install"; !slices.Equal(opened, []string{want}) {
 		t.Errorf("opened %v, want %s", opened, want)
 	}
@@ -525,12 +616,43 @@ func inkRuns(img *image.RGBA) (first, last image.Rectangle) {
 	return first, last
 }
 
+// Images show from the document's directory when it has no root, but none
+// a symbolic link leads to outside it.
+func TestMarkdownImageBoundary(t *testing.T) {
+	renderer = newRenderService(func() (renderPage, error) { return nil, errors.New("no page in tests") })
+	dir, outside := tempDir(t), tempDir(t)
+	for _, p := range []string{filepath.Join(dir, "in.png"), filepath.Join(outside, "secret.png")} {
+		os.WriteFile(p, pngBytes(40, 30), 0o644)
+	}
+	if err := os.Symlink(filepath.Join(outside, "secret.png"), filepath.Join(dir, "link.png")); err != nil {
+		t.Skip(err)
+	}
+	files := &diskFiles{}
+	buf := editor.NewBuffer("![Linked](link.png)\n\n![Above](../in.png)\n\n![Inside](in.png)\n")
+	tt := ui.NewTester(func() {
+		Markdown(MarkdownSource{Buffer: buf, Version: buf.Version, Files: files, Path: filepath.Join(dir, "a.md")}, MarkdownOptions{}).
+			Style(s.Width(s.Fill), s.Height(s.Fill))
+	}, 800, 600)
+	waitFor(t, tt, "the image inside", func() bool { r, ok := tt.Find("Inside"); return ok && r.W == 40 })
+	waitFor(t, tt, "the linked one's refusal", func() bool { return files.stats.Load() == 2 })
+	if n := files.reads.Load(); n != 1 || !tt.HasText("Linked") || !tt.HasText("Above") {
+		t.Errorf("read %d files, shows %q", n, tt.Texts())
+	}
+}
+
 func TestImageViewer(t *testing.T) {
 	data := pngBytes(40, 30)
 	img := Image{Name: "a.png", Key: "test:a", Load: func() ([]byte, error) { return data, nil }}
+	// Nothing shows until the app knows the image.
+	shown := ui.NewSignalFunc(Image{}, func(a, b Image) bool { return a.Key == b.Key })
 	tt := ui.NewTester(func() {
-		ImageViewer(func() Image { return img }, ImageViewerOptions{}).Style(s.Width(s.Fill), s.Height(s.Fill))
+		ImageViewer(shown.Get, ImageViewerOptions{}).Style(s.Width(s.Fill), s.Height(s.Fill))
 	}, 600, 400)
+	tt.Advance(50 * time.Millisecond)
+	if slices.ContainsFunc(tt.Texts(), func(text string) bool { return strings.Contains(text, "Can't show") }) {
+		t.Errorf("shows %q before the image is known", tt.Texts())
+	}
+	shown.Set(img)
 	waitFor(t, tt, "the image", func() bool { return tt.HasText("40 × 30") })
 	if !tt.HasText("100%") {
 		t.Errorf("a small image doesn't show at its size: %q", tt.Texts())

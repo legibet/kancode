@@ -6,18 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"os"
 	"path"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/document"
 	"github.com/legibet/kancode/internal/git"
+	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/preview"
 	"github.com/legibet/kancode/internal/settings"
 )
@@ -66,18 +66,19 @@ func (d diffSpec) key() string {
 	return fmt.Sprint(d.kind, "\x00", d.path, "\x00", d.orig, "\x00", d.rev, "\x00", d.entryID, "\x00", d.newEntryID)
 }
 
-// abs returns the file's path in the worktree at root.
 // onWorktree reports whether the right side is the worktree's file, its
 // document, rather than a version Git or local history keeps.
 func (d diffSpec) onWorktree() bool {
 	return d.kind != diffStaged && d.kind != diffCommit && !(d.kind == diffLocalHistory && d.newEntryID != "")
 }
 
-func (d diffSpec) abs(root string) string {
-	if filepath.IsAbs(d.path) {
+// abs returns the file's path on the machine of sess, in its worktree
+// unless the path is absolute already.
+func (d diffSpec) abs(sess *Session) string {
+	if sess.machine.paths.IsAbs(d.path) {
 		return d.path
 	}
-	return filepath.Join(root, filepath.FromSlash(d.path))
+	return sess.abs(d.path)
 }
 
 func (d diffSpec) oldPath() string {
@@ -350,11 +351,8 @@ func (sess *Session) newDiffTab(spec diffSpec, asPreview bool) *Tab {
 		},
 	}
 	d.state.Font, d.state.LineHeight = codeFont(sess.win.app.fontSettings())
-	name := path.Base(spec.path)
-	if filepath.IsAbs(spec.path) {
-		name = filepath.Base(spec.path)
-	}
-	tabPath := spec.abs(sess.root)
+	name := sess.machine.paths.Base(spec.path)
+	tabPath := spec.abs(sess)
 	if spec.currentPath != "" {
 		tabPath = spec.currentPath
 	}
@@ -401,23 +399,18 @@ func isLockfile(p string) bool { return lockfiles[path.Base(p)] }
 // lines collapsed.
 const largeDiff = 512 << 10
 
-// worktreeSide is what the worktree has at a diff's path, when it isn't a
-// file a document shows.
-type worktreeSide struct {
-	link      *string // a symlink's target
-	submodule bool    // a directory: a submodule's checkout
-}
-
 // loadDiff reads the sides of a diff, again as they change. Only the
-// latest load shows, with the HEAD it read.
+// latest load shows, with the HEAD it read. Everything it needs of the
+// machine is asked for at once, the worktree's document too, so that a
+// diff opens in one wait however far the machine is.
 func (sess *Session) loadDiff(d *diffTab) {
-	repo, spec := sess.repo, d.spec
-	abs := spec.abs(sess.root)
+	m, repo, ctx, spec := sess.machine, sess.repo, sess.ctx, d.spec
+	abs := spec.abs(sess)
 	if spec.kind == diffDisk {
 		// The disk's side follows the file by itself.
 		if d.doc == nil {
 			d.wholeFile = true
-			sess.openDiffDoc(d, abs)
+			sess.openDiffDoc(d, abs)(true)
 		}
 		return
 	}
@@ -430,86 +423,73 @@ func (sess *Session) loadDiff(d *diffTab) {
 	}
 	// A refresh while this load runs compares HEAD with the one it reads.
 	d.headOID = head
-	hist := sess.win.app.history
+	showDoc := func(bool) {}
+	if d.doc == nil && spec.onWorktree() && !showsPicture(spec.path) {
+		showDoc = sess.openDiffDoc(d, abs)
+	}
+
+	// A side without the file is empty, as is that of no commit: HEAD
+	// before the first one, or a root commit's parent.
+	side := func(c *git.Content, err error) (*git.Content, error) {
+		if errors.Is(err, git.ErrPathNotFound) {
+			return &git.Content{}, nil
+		}
+		return c, err
+	}
+	index := func() (*git.Content, error) { return side(repo.ReadIndex(ctx, spec.path)) }
+	commit := func(rev, p string) (*git.Content, error) {
+		if rev == "" {
+			return &git.Content{}, nil
+		}
+		return side(repo.ReadCommit(ctx, rev, p))
+	}
+	snapshot := func(id string) (*git.Content, error) {
+		data, _, err := m.history.Read(abs, id)
+		return &git.Content{OID: id, Data: data}, err
+	}
 	go func() {
-		ctx := sess.ctx
-		read := func(rev, p string) (*git.Content, error) {
-			var c *git.Content
-			var err error
-			if rev == "" {
-				c, err = repo.ReadIndex(ctx, p)
-			} else {
-				c, err = repo.ReadCommit(ctx, rev, p)
+		var old, cur *git.Content // cur is nil for the worktree's file
+		var oldErr, curErr error
+		var file host.FileInfo // zero when the worktree has none
+		var reads sync.WaitGroup
+		reads.Go(func() {
+			switch spec.kind {
+			case diffLocalHistory:
+				old, oldErr = snapshot(spec.entryID)
+			case diffUnstaged:
+				old, oldErr = index()
+			case diffStaged:
+				old, oldErr = commit(head, spec.oldPath())
+			case diffCompare, diffCommitWorktree:
+				old, oldErr = commit(spec.rev, spec.oldPath())
+			case diffCommit:
+				old, oldErr = commit(spec.parent, spec.oldPath())
 			}
-			if errors.Is(err, git.ErrPathNotFound) {
-				return &git.Content{}, nil
-			}
-			return c, err
-		}
-		var old, cur *git.Content // cur is nil for the worktree's document
-		var err error
-		switch spec.kind {
-		case diffLocalHistory:
-			if data, _, rerr := hist.Read(abs, spec.entryID); rerr != nil {
-				err = rerr
-			} else {
-				old = &git.Content{OID: spec.entryID, Data: data}
-			}
-			if err == nil && spec.newEntryID != "" {
-				if data, _, rerr := hist.Read(abs, spec.newEntryID); rerr != nil {
-					err = rerr
-				} else {
-					cur = &git.Content{OID: spec.newEntryID, Data: data}
+		})
+		if !spec.onWorktree() {
+			reads.Go(func() {
+				switch spec.kind {
+				case diffLocalHistory:
+					cur, curErr = snapshot(spec.newEntryID)
+				case diffStaged:
+					cur, curErr = index()
+				case diffCommit:
+					cur, curErr = commit(spec.rev, spec.path)
 				}
-			}
-		case diffUnstaged:
-			old, err = read("", spec.path)
-		case diffStaged:
-			old = &git.Content{}
-			if head != "" {
-				old, err = read(head, spec.oldPath())
-			}
-			if err == nil {
-				cur, err = read("", spec.path)
-			}
-		case diffCompare:
-			// HEAD without commits is its own merge base: nothing.
-			old = &git.Content{}
-			if spec.rev != "" {
-				old, err = read(spec.rev, spec.oldPath())
-			}
-		case diffCommit:
-			old = &git.Content{}
-			if spec.parent != "" {
-				old, err = read(spec.parent, spec.oldPath())
-			}
-			if err == nil {
-				cur, err = read(spec.rev, spec.path)
-			}
-		case diffCommitWorktree:
-			old, err = read(spec.rev, spec.oldPath())
+			})
 		}
-		onDisk := isFile(abs)
-		var wt worktreeSide
-		if cur == nil {
-			if fi, serr := os.Lstat(abs); serr == nil {
-				switch {
-				case fi.Mode()&os.ModeSymlink != 0:
-					target, _ := os.Readlink(abs)
-					wt.link = &target
-				case fi.IsDir():
-					wt.submodule = true
-				}
-			}
-		}
+		reads.Go(func() { file, _ = m.Stat(ctx, abs) })
+		reads.Wait()
 		sess.win.native.Update(func() {
 			if d.gen != gen || d.closed {
+				showDoc(false)
 				return
 			}
 			d.loading.Set(false)
-			d.onDisk.Set(onDisk)
+			d.onDisk.Set(file.Regular)
 			d.note.Set("")
-			if err != nil {
+			if err := cmp.Or(oldErr, curErr); err != nil {
+				showDoc(false)
 				prefix := "Can't read the file from Git: "
 				if spec.kind == diffLocalHistory {
 					prefix = "Can't read local history entry: "
@@ -518,45 +498,49 @@ func (sess *Session) loadDiff(d *diffTab) {
 				d.loaded.Set(true)
 				return
 			}
-			sess.showDiffSides(d, abs, old, cur, wt)
+			showDoc(sess.showDiffSides(d, old, cur, file))
 		})
 	}()
 }
 
-// showDiffSides puts what was read in the diff's buffers; the worktree
-// side opens the file's document.
-func (sess *Session) showDiffSides(d *diffTab, abs string, old, cur *git.Content, wt worktreeSide) {
+// showDiffSides puts what was read in the diff's buffers, file being what
+// the worktree has at the path. It reports whether the diff still waits
+// for the file's document, its worktree side.
+func (sess *Session) showDiffSides(d *diffTab, old, cur *git.Content, file host.FileInfo) bool {
+	var link, submodule bool // what the worktree side is instead of a file
 	if cur == nil {
 		cur = &git.Content{} // the worktree's, which the document shows
+		link = file.Link != ""
+		submodule = file.Dir && !link
 	} else {
 		d.shownNew = cur.Blob
 	}
 	d.shownOld = old.Blob
+	note := func(text string) bool {
+		sess.unbindDoc(d)
+		d.note.Set(text)
+		d.loaded.Set(true)
+		return false
+	}
 	special := func(mode string) bool { return mode == git.ModeSymlink || mode == git.ModeSubmodule }
 	d.wholeFile = old.Filter != "" || cur.Filter != "" || special(old.Mode) || special(cur.Blob.Mode) ||
-		wt.link != nil || wt.submodule
+		link || submodule
 	switch {
 	case old.Filter != "" || cur.Filter != "":
-		d.note.Set(fmt.Sprintf("Git stores this file through the “%s” filter, which KanCode doesn't run.", cmp.Or(old.Filter, cur.Filter)))
-		d.loaded.Set(true)
-		return
-	case old.Mode == git.ModeSubmodule || cur.Blob.Mode == git.ModeSubmodule || wt.submodule:
-		d.note.Set(fmt.Sprintf("Submodule: %s → %s", shortOID(old.OID), cmp.Or(shortOID(cur.Blob.OID), "its checkout")))
-		d.loaded.Set(true)
-		return
+		return note(fmt.Sprintf("Git stores this file through the “%s” filter, which KanCode doesn't run.", cmp.Or(old.Filter, cur.Filter)))
+	case old.Mode == git.ModeSubmodule || cur.Blob.Mode == git.ModeSubmodule || submodule:
+		return note(fmt.Sprintf("Submodule: %s → %s", shortOID(old.OID), cmp.Or(shortOID(cur.Blob.OID), "its checkout")))
 	}
-	name := path.Base(d.spec.path)
-	if isViewerImage(name) && !strings.EqualFold(path.Ext(name), ".svg") {
+	name := sess.machine.paths.Base(d.spec.path)
+	if showsPicture(name) {
 		d.wholeFile = true
-		d.images.Set([2]*preview.Image{gitImage(name, old), d.newImage(name, abs, cur)})
+		d.images.Set([2]*preview.Image{gitImage(name, old), sess.newImage(d, name, cur, file)})
 		d.loaded.Set(true)
-		return
+		return false
 	}
 	oldFmt, oldText := document.Decode(name, old.Data)
 	if oldFmt.Kind != document.Text {
-		d.note.Set("Binary file")
-		d.loaded.Set(true)
-		return
+		return note("Binary file")
 	}
 	d.oldEnc = oldFmt.Encoding
 	// A large file's unchanged lines start collapsed, as a lockfile's.
@@ -572,55 +556,100 @@ func (sess *Session) showDiffSides(d *diffTab, abs string, old, cur *git.Content
 	case !d.spec.onWorktree():
 		curFmt, curText := document.Decode(name, cur.Data)
 		if curFmt.Kind != document.Text {
-			d.note.Set("Binary file")
-			d.loaded.Set(true)
-			return
+			return note("Binary file")
 		}
 		d.newEnc = curFmt.Encoding
 		d.wholeFile = d.wholeFile || curFmt.ReadOnly != ""
 		setText(d.state.New, curText, lang)
-	case wt.link != nil:
+	case link:
 		// A symlink shows its target, as Git stores it.
-		setText(d.state.New, *wt.link, lang)
+		sess.unbindDoc(d)
+		setText(d.state.New, file.Link, lang)
 	case d.doc == nil:
 		// The worktree side is the document, edited where it shows.
-		sess.openDiffDoc(d, abs)
+		return true
+	}
+	d.state.Refresh()
+	d.loaded.Set(true)
+	return false
+}
+
+// unbindDoc gives the diff's worktree side a buffer of its own again, as
+// it no longer shows the document: what it shows instead must never go
+// into the document's text. Unsaved changes no other tab shows get a tab.
+func (sess *Session) unbindDoc(d *diffTab) {
+	doc := d.doc
+	if doc == nil {
 		return
+	}
+	d.doc = nil
+	d.state.New, d.state.Editable = editor.NewBuffer(""), false
+	if doc.Dirty().Peek() && sess.win.app.tabsOf(doc) == 0 {
+		sess.addDocTab(doc, openOptions{})
+		return
+	}
+	doc.Release()
+}
+
+// openDiffDoc opens the file's document for the worktree side of a diff.
+// What it returns is called once, when it is known whether the diff shows
+// the document: it does as soon as it is open, or lets go of it.
+func (sess *Session) openDiffDoc(d *diffTab, abs string) (show func(bool)) {
+	var use func(bool) // set once the document is open
+	var decided, wanted bool
+	m, gen := sess.machine, d.gen
+	m.whenRestored(func() {
+		m.docs.Open(abs, func(doc *document.Document, err error) {
+			use = func(show bool) {
+				// The diff may have closed, or a later load may have found
+				// it shows something else.
+				if show && !d.closed && d.gen == gen && d.doc == nil {
+					d.showDoc(doc, err)
+				} else if err == nil {
+					doc.Release()
+				}
+			}
+			if decided {
+				use(wanted)
+			}
+		})
+	})
+	return func(show bool) {
+		decided, wanted = true, show
+		if use != nil {
+			use(show)
+		}
+	}
+}
+
+// showDoc makes doc, or nothing when err says it didn't open, the
+// worktree side of the diff.
+func (d *diffTab) showDoc(doc *document.Document, err error) {
+	switch {
+	case err != nil:
+		// A file deleted in the worktree: nothing on the right.
+		d.state.New.Reset("")
+	case doc.Format().Peek().Kind != document.Text:
+		doc.Release()
+		d.note.Set("Binary file")
+	default:
+		d.doc = doc
+		d.state.New = doc.Buffer()
+		if d.spec.kind == diffDisk {
+			d.state.Old, d.release = doc.Disk()
+			d.state.Old.SetLanguage(doc.Buffer().Language())
+		}
+		d.state.Editable = doc.Format().Peek().ReadOnly == ""
+		d.wholeFile = d.wholeFile || !d.state.Editable
 	}
 	d.state.Refresh()
 	d.loaded.Set(true)
 }
 
-// openDiffDoc makes the file's document the worktree side of a diff.
-func (sess *Session) openDiffDoc(d *diffTab, abs string) {
-	sess.win.app.whenRestored(func() {
-		sess.win.app.docs.Open(abs, func(doc *document.Document, err error) {
-			// A tab closed, or a document opened by an earlier load.
-			if err == nil && (d.closed || d.doc != nil) {
-				doc.Release()
-				return
-			}
-			switch {
-			case err == nil && doc.Format().Peek().Kind != document.Text:
-				doc.Release()
-				d.note.Set("Binary file")
-			case err == nil:
-				d.doc = doc
-				d.state.New = doc.Buffer()
-				if d.spec.kind == diffDisk {
-					d.state.Old, d.release = doc.Disk()
-					d.state.Old.SetLanguage(doc.Buffer().Language())
-				}
-				d.state.Editable = doc.Format().Peek().ReadOnly == ""
-				d.wholeFile = d.wholeFile || !d.state.Editable
-			default:
-				// A file deleted in the worktree: nothing on the right.
-				d.state.New.Reset("")
-			}
-			d.state.Refresh()
-			d.loaded.Set(true)
-		})
-	})
+// showsPicture reports whether the diff of a file shows its versions as
+// pictures: an SVG's shows its text.
+func showsPicture(name string) bool {
+	return isViewerImage(name) && !strings.EqualFold(path.Ext(name), ".svg")
 }
 
 // gitImage is the version of an image Git keeps, nil if it has none.
@@ -633,15 +662,15 @@ func gitImage(name string, c *git.Content) *preview.Image {
 }
 
 // newImage is the image a diff's right side shows: Git's version, or the
-// worktree's file.
-func (d *diffTab) newImage(name, abs string, cur *git.Content) *preview.Image {
-	if !d.spec.onWorktree() {
+// worktree's file, nil when it has none.
+func (sess *Session) newImage(d *diffTab, name string, cur *git.Content, file host.FileInfo) *preview.Image {
+	switch {
+	case !d.spec.onWorktree():
 		return gitImage(name, cur)
-	}
-	if _, err := os.Stat(abs); err != nil {
+	case !file.Regular:
 		return nil
 	}
-	img := preview.ImageFile(abs)
+	img := preview.ImageFile(sess.ctx, sess.machine, file)
 	return &img
 }
 
@@ -964,21 +993,15 @@ func (sess *Session) diffView(g *Group, t *Tab) {
 // gone since d loaded hides its Open File instead.
 func (sess *Session) openWorktreeFile(d *diffTab, abs string) {
 	go func() {
-		ok := isFile(abs)
+		file, err := sess.machine.Stat(sess.ctx, abs)
 		sess.win.native.Update(func() {
-			if ok {
+			if err == nil && file.Regular {
 				sess.openFile(abs, openOptions{})
 			} else {
 				d.onDisk.Set(false)
 			}
 		})
 	}()
-}
-
-// isFile reports whether path is a regular file, or a symlink to one.
-func isFile(path string) bool {
-	fi, err := os.Stat(path)
-	return err == nil && fi.Mode().IsRegular()
 }
 
 // settled says which sides of a diff of the index now match, as Git
@@ -1197,7 +1220,7 @@ func diffOfRow(r changeRow) (diffSpec, bool) {
 func (w *Window) openConflict(doc *document.Document) {
 	p := doc.Path().Peek()
 	for _, sess := range w.sessions {
-		if rel, ok := relWithin(sess.root, p); ok && rel != "" {
+		if rel, ok := sess.relWithin(p); ok && rel != "" {
 			if sess != w.session.Peek() {
 				w.show(sess)
 			}
@@ -1215,7 +1238,7 @@ func (sess *Session) conflictActions(t *Tab) {
 	d := t.diff
 	done := func(err error) {
 		if err != nil {
-			sess.win.showError("Can't save "+path.Base(d.spec.path), err)
+			sess.win.showError("Can't save "+sess.machine.paths.Base(d.spec.path), err)
 			return
 		}
 		sess.win.app.wrote(d.doc)

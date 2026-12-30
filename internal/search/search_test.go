@@ -365,7 +365,6 @@ func collect(t *testing.T, m *Matcher, opts Options) (map[string][]string, Summa
 func TestSearch(t *testing.T) {
 	root, paths := writeFiles(t, map[string]string{
 		"a.txt":         "needle\n",
-		"open.txt":      "no match on disk\n",
 		"src/b.go":      "x needle needle\n",
 		"src/c_test.go": "needle\n",
 		"bom.txt":       "\uFEFFneedle",
@@ -379,23 +378,16 @@ func TestSearch(t *testing.T) {
 		Root:        root,
 		Paths:       paths,
 		MaxFileSize: 10000,
-		Overlay: func(p string) (string, bool) {
-			if p == "open.txt" {
-				return "the needle is in the document", true
-			}
-			return "", false
-		},
 	}
 	got, sum := collect(t, m, opts)
 	want := map[string][]string{
 		"a.txt":         {"0:0-0:6"},
-		"open.txt":      {"0:4-0:10"},
 		"src/b.go":      {"0:2-0:8", "0:9-0:15"},
 		"src/c_test.go": {"0:0-0:6"},
 		"bom.txt":       {"0:0-0:6"},       // columns as in the document, without the BOM
 		"late-nul.txt":  {"0:9002-0:9008"}, // NUL only after the first 8 KiB
 	}
-	if fmt.Sprint(got) != fmt.Sprint(want) || sum != (Summary{Files: 6, Matches: 7}) {
+	if fmt.Sprint(got) != fmt.Sprint(want) || sum != (Summary{Files: 5, Matches: 6}) {
 		t.Errorf("got %v %+v\nwant %v", got, sum, want)
 	}
 

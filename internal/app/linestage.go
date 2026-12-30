@@ -393,7 +393,7 @@ func editorLines(st *editor.State) lineSet {
 // lines are those selected when asked: a selection moved, an edit or
 // another index version meanwhile stops it.
 func (sess *Session) stageEditorLines(t *Tab) {
-	rel, ok := relWithin(sess.root, t.filePath())
+	rel, ok := sess.relWithin(t.filePath())
 	b := sess.bases[rel]
 	if !ok || b == nil || !b.ready || t.doc == nil {
 		return
@@ -423,7 +423,7 @@ func (sess *Session) stageEditorLines(t *Tab) {
 // revertEditorLines reverts the lines of an editor's selections to the
 // index version its gutter shows, leaving the document unsaved.
 func (sess *Session) revertEditorLines(t *Tab) {
-	rel, ok := relWithin(sess.root, t.filePath())
+	rel, ok := sess.relWithin(t.filePath())
 	b := sess.bases[rel]
 	if !ok || b == nil || !b.ready || t.doc == nil || t.editor.ReadOnly {
 		return

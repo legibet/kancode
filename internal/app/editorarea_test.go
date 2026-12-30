@@ -13,6 +13,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/document"
 	"github.com/legibet/kancode/internal/keymap"
+	"github.com/legibet/kancode/internal/local"
 	"github.com/legibet/kancode/internal/localhistory"
 	"github.com/legibet/kancode/internal/settings"
 )
@@ -24,15 +25,21 @@ func testSession(t *testing.T) *Session {
 	posted := make(chan func(), 64)
 	a := &App{
 		keymap: keymap.Default(), settings: settings.Default(), state: &savedState{},
-		docs:                document.NewRegistry(func(fn func()) { posted <- fn }, ""),
-		history:             localhistory.New("", true, nil),
 		localHistoryEnabled: ui.NewSignal(true),
 		timelineHideLocal:   ui.NewSignal(false),
 		timelineHideGit:     ui.NewSignal(false),
-		restored:            true,
+	}
+	h := local.New()
+	a.local = &machine{
+		Host: h, app: a, paths: h.Paths(), local: true,
+		docs:     document.NewRegistry(func(fn func()) { posted <- fn }, h, h.Paths(), ""),
+		history:  localhistory.New("", true, nil),
+		restored: true,
+		home:     ui.NewSignal(""),
+		git:      ui.NewSignalFunc(gitCheck{}, nil),
 	}
 	w := &Window{
-		app: a, sessions: map[string]*Session{},
+		app: a, machine: a.local, sessions: map[string]*Session{},
 		timelineOpen:   ui.NewSignal(false),
 		timelineHeight: ui.NewSignal[float32](240),
 	}
@@ -76,7 +83,7 @@ func openDoc(t *testing.T, sess *Session, name, text string) *document.Document 
 		t.Fatal(err)
 	}
 	var doc *document.Document
-	sess.win.app.docs.Open(p, func(d *document.Document, err error) {
+	sess.machine.docs.Open(p, func(d *document.Document, err error) {
 		if err != nil {
 			t.Error(err)
 		}
@@ -241,10 +248,10 @@ func TestUnsavedInClosingTabs(t *testing.T) {
 	sess := testSession(t)
 	a := sess.win.app
 	g0 := sess.groups.Peek()[0]
-	doc := a.docs.NewUntitled()
+	doc := a.local.docs.NewUntitled()
 	doc.Buffer().Edit(editor.Edit{Text: "draft"})
 	doc.Touch()
-	clean := a.docs.NewUntitled()
+	clean := a.local.docs.NewUntitled()
 	t1, t2 := sess.textTab(doc, false), sess.textTab(clean, false)
 	g0.add(t1, false)
 	g0.add(t2, false)
@@ -295,7 +302,7 @@ func TestSnapshotKeepsGroupShares(t *testing.T) {
 	g1 := sess.addGroup(g0)
 	sess.addGroup(g1) // empty: not kept
 	imageTabs(sess, g1, "b")
-	doc := sess.win.app.docs.NewUntitled()
+	doc := sess.machine.docs.NewUntitled()
 	md := sess.markdownTab(doc)
 	g1.add(md, false)
 	doc.Release()
@@ -346,7 +353,7 @@ func TestRestoreKeepsSizesScrollAndPreviews(t *testing.T) {
 	s := sess.snapshot()
 
 	// The same worktree's session in another window.
-	w := &Window{app: sess.win.app, sessions: map[string]*Session{}}
+	w := &Window{app: sess.win.app, machine: sess.machine, sessions: map[string]*Session{}}
 	again := newSession(w, sess.root, nil)
 	sess.win.app.windows = append(sess.win.app.windows, w)
 	mainThread[again] = mainThread[sess]

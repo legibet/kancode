@@ -1,6 +1,7 @@
 package document
 
 import (
+	"context"
 	"errors"
 	"io/fs"
 	"os"
@@ -13,6 +14,8 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/legibet/kancode/internal/host"
+	"github.com/legibet/kancode/internal/local"
 )
 
 // loop is a test's main thread: what goroutines post waits in it until
@@ -44,15 +47,83 @@ func (l *loop) until(cond func() bool) {
 	}
 }
 
+// files are this machine's, whose moves a test may hold, and which a
+// test may put out of reach as a machine whose connection is lost.
+type files struct {
+	*local.Host
+	// moved runs once a file is renamed, before the move answers.
+	moved func()
+	// offline fails reads and writes with host.ErrOffline. With
+	// lostAnswer a write still reaches the file, and fails with
+	// host.ErrUnanswered: its answer alone is lost.
+	offline, lostAnswer bool
+}
+
+func (f *files) ReadFile(ctx context.Context, path string, unless host.Hash) (host.File, error) {
+	if f.offline {
+		return host.File{}, host.ErrOffline
+	}
+	return f.Host.ReadFile(ctx, path, unless)
+}
+
+func (f *files) WriteFile(ctx context.Context, w host.Write) (host.Written, error) {
+	if f.offline && !f.lostAnswer {
+		return host.Written{}, host.ErrOffline
+	}
+	written, err := f.Host.WriteFile(ctx, w)
+	if f.offline {
+		return host.Written{}, host.ErrUnanswered
+	}
+	return written, err
+}
+
+func (f *files) Move(ctx context.Context, from, to string) (host.Moved, error) {
+	m, err := f.Host.Move(ctx, from, to)
+	if f.moved != nil {
+		f.moved()
+	}
+	return m, err
+}
+
 type env struct {
 	*loop
-	r   *Registry
-	dir string
+	r     *Registry
+	files *files
+	dir   string
 }
 
 func newEnv(t *testing.T) *env {
 	l := newLoop(t)
-	return &env{loop: l, r: NewRegistry(l.post, filepath.Join(tempDir(t), "backups")), dir: tempDir(t)}
+	f := &files{Host: local.New()}
+	return &env{loop: l, files: f, r: NewRegistry(l.post, f, host.Paths{}, filepath.Join(tempDir(t), "backups")), dir: tempDir(t)}
+}
+
+// tempDir returns a canonical temporary directory: on macOS t.TempDir is
+// under /var, a symlink to /private/var.
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// caseInsensitive reports whether dir's volume ignores case, as macOS's
+// and Windows' do by default.
+func caseInsensitive(t *testing.T, dir string) bool {
+	t.Helper()
+	put(t, filepath.Join(dir, "case-probe"), "")
+	defer os.Remove(filepath.Join(dir, "case-probe"))
+	_, err := os.Stat(filepath.Join(dir, "CASE-PROBE"))
+	return err == nil
+}
+
+func put(t *testing.T, path, data string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(data), 0o644); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // file writes a file in the environment's directory and returns its path.
@@ -115,7 +186,7 @@ func disk(t *testing.T, path string) string {
 }
 
 func isConflict(err error) bool {
-	var c *ConflictError
+	var c *host.ConflictError
 	return errors.As(err, &c)
 }
 
@@ -408,9 +479,6 @@ func TestSaveRecreatesDeleted(t *testing.T) {
 	if err := e.save(d, (*Document).Save); !isConflict(err) {
 		t.Errorf("save over a file that appeared: %v", err)
 	}
-	if err := createFile(p, nil); !errors.Is(err, fs.ErrExist) {
-		t.Errorf("createFile over an existing file: %v", err)
-	}
 }
 
 func TestSaveNeverCreatesDirectory(t *testing.T) {
@@ -590,33 +658,6 @@ func TestAtomicSavePreservesMode(t *testing.T) {
 	}
 }
 
-func TestSaveKeepsGroup(t *testing.T) {
-	groups, _ := os.Getgroups()
-	e := newEnv(t)
-	p := e.file("a.txt", "one\n")
-	info, _ := os.Stat(p)
-	_, gid := owner(info)
-	other := -1
-	for _, g := range groups {
-		if g != gid {
-			other = g
-			break
-		}
-	}
-	if other < 0 || os.Chown(p, -1, other) != nil {
-		t.Skip("no other group to give the file")
-	}
-	d := e.open(p)
-	typeIn(d, "two\n")
-	if err := e.save(d, (*Document).Save); err != nil {
-		t.Fatal(err)
-	}
-	info, _ = os.Stat(p)
-	if _, got := owner(info); got != other {
-		t.Errorf("group %d, want %d", got, other)
-	}
-}
-
 func TestSaveThroughSymlink(t *testing.T) {
 	e := newEnv(t)
 	target := e.file("target.txt", "one\n")
@@ -629,7 +670,7 @@ func TestSaveThroughSymlink(t *testing.T) {
 	}
 	// A path that became a symlink since it was opened is written
 	// through too.
-	if _, _, _, _, err := writeFile(link, []byte("three\n"), baseline{}, false, 0); err != nil {
+	if _, err := e.files.WriteFile(t.Context(), host.Write{Path: link, Data: []byte("three\n")}); err != nil {
 		t.Fatal(err)
 	}
 	if fi, _ := os.Lstat(link); fi.Mode()&fs.ModeSymlink == 0 {
@@ -937,7 +978,7 @@ func TestMovedFollowsRename(t *testing.T) {
 		t.Helper()
 		var err error
 		finished := false
-		e.r.Move(from, func() (string, error) { return to, os.Rename(from, to) }, func(e error) { err, finished = e, true })
+		e.r.Move(from, to, func(e error) { err, finished = e, true })
 		e.until(func() bool { return finished })
 		if err != nil {
 			t.Fatal(err)
@@ -949,7 +990,7 @@ func TestMovedFollowsRename(t *testing.T) {
 	// The language follows the file's new name.
 	to := filepath.Join(e.dir, "renamed.go")
 	move(filepath.Join(e.dir, "a.txt"), to)
-	key, _ := Canonical(to)
+	key, _ := local.Canonical(to)
 	e.check(a)
 	if a.Path().Peek() != key || a.Deleted().Peek() || a.Dirty().Peek() {
 		t.Errorf("renamed file: path %s, deleted %v, dirty %v", a.Path().Peek(), a.Deleted().Peek(), a.Dirty().Peek())
@@ -961,7 +1002,7 @@ func TestMovedFollowsRename(t *testing.T) {
 	// A directory: its files' documents follow, unsaved changes and all;
 	// a sibling whose name starts the same doesn't.
 	move(filepath.Join(e.dir, "dir"), filepath.Join(e.dir, "moved"))
-	dirTo, _ := Canonical(filepath.Join(e.dir, "moved"))
+	dirTo, _ := local.Canonical(filepath.Join(e.dir, "moved"))
 	if want := filepath.Join(dirTo, "b.txt"); sub.Path().Peek() != want {
 		t.Errorf("moved directory's file at %s, want %s", sub.Path().Peek(), want)
 	}
@@ -971,7 +1012,7 @@ func TestMovedFollowsRename(t *testing.T) {
 	if got := disk(t, filepath.Join(dirTo, "b.txt")); got != "b\nedit\n" {
 		t.Errorf("saved %q", got)
 	}
-	if want, _ := Canonical(filepath.Join(e.dir, "dirt/c.txt")); other.Path().Peek() != want {
+	if want, _ := local.Canonical(filepath.Join(e.dir, "dirt/c.txt")); other.Path().Peek() != want {
 		t.Errorf("sibling moved to %s", other.Path().Peek())
 	}
 	var found *Document
@@ -990,11 +1031,8 @@ func TestMoveHoldsSaves(t *testing.T) {
 	a := e.open(from)
 	typeIn(a, "edit\n")
 	proceed, moved := make(chan struct{}), false
-	e.r.Move(from, func() (string, error) {
-		err := os.Rename(from, to)
-		<-proceed // a save now would find the old path empty
-		return to, err
-	}, func(err error) {
+	e.files.moved = func() { <-proceed } // a save now would find the old path empty
+	e.r.Move(from, to, func(err error) {
 		if err != nil {
 			t.Error(err)
 		}
@@ -1033,14 +1071,14 @@ func TestMoveSymlink(t *testing.T) {
 	}
 	to := filepath.Join(e.dir, "sub", "link.txt")
 	finished := false
-	e.r.Move(link, func() (string, error) { return to, os.Rename(link, to) }, func(err error) {
+	e.r.Move(link, to, func(err error) {
 		if err != nil {
 			t.Error(err)
 		}
 		finished = true
 	})
 	e.until(func() bool { return finished })
-	if got, _ := Canonical(target); d.Path().Peek() != want || want != got {
+	if got, _ := local.Canonical(target); d.Path().Peek() != want || want != got {
 		t.Errorf("document of the target at %s, want %s", d.Path().Peek(), got)
 	}
 }
@@ -1053,12 +1091,11 @@ func TestOpenWaitsForMove(t *testing.T) {
 	a := e.open(from)
 	renamed, proceed := make(chan struct{}), make(chan struct{})
 	moved := false
-	e.r.Move(from, func() (string, error) {
-		err := os.Rename(from, to)
+	e.files.moved = func() {
 		close(renamed)
 		<-proceed
-		return to, err
-	}, func(err error) {
+	}
+	e.r.Move(from, to, func(err error) {
 		if err != nil {
 			t.Error(err)
 		}
@@ -1134,7 +1171,7 @@ func TestOnSaveAndOnMoveHooks(t *testing.T) {
 	var conflictErr error
 	d.Save(func(err error) { conflictErr, done = err, true })
 	e.until(func() bool { return done })
-	if _, ok := errors.AsType[*ConflictError](conflictErr); !ok {
+	if _, ok := errors.AsType[*host.ConflictError](conflictErr); !ok {
 		t.Fatalf("expected conflict, got %v", conflictErr)
 	}
 	if len(events) != 1 {
@@ -1188,15 +1225,15 @@ func TestOnSaveAndOnMoveHooks(t *testing.T) {
 	// Registry.Move invokes onMove with canonical paths.
 	p3 := filepath.Join(e.dir, "c.txt")
 	done = false
-	e.r.Move(p2, func() (string, error) { return p3, os.Rename(p2, p3) }, func(err error) {
+	e.r.Move(p2, p3, func(err error) {
 		if err != nil {
 			t.Error(err)
 		}
 		done = true
 	})
 	e.until(func() bool { return done })
-	wantFrom, _ := Canonical(p2)
-	wantTo, _ := Canonical(p3)
+	wantFrom, _ := local.Canonical(p2)
+	wantTo, _ := local.Canonical(p3)
 	if len(moves) != 1 || moves[0][0] != wantFrom || moves[0][1] != wantTo {
 		t.Fatalf("moves = %+v, want [%s -> %s]", moves, wantFrom, wantTo)
 	}
@@ -1227,10 +1264,162 @@ func TestSaveRestoreDetectsConflictWhenMatchingOldBaseline(t *testing.T) {
 	var saveErr error
 	d.SaveWithSource(SaveRestore, func(err error) { saveErr, done = err, true })
 	e.until(func() bool { return done })
-	if _, ok := errors.AsType[*ConflictError](saveErr); !ok {
-		t.Fatalf("SaveRestore error = %v, want *ConflictError", saveErr)
+	if _, ok := errors.AsType[*host.ConflictError](saveErr); !ok {
+		t.Fatalf("SaveRestore error = %v, want *host.ConflictError", saveErr)
 	}
 	if disk(t, p) != "C\n" {
 		t.Fatalf("disk was modified despite conflict: %q", disk(t, p))
 	}
+}
+
+// A save whose answer the connection lost is found on the file as the
+// machine is reached again: the document is saved, as if it had been
+// answered.
+func TestSaveWithLostAnswerIsFoundOnReconnect(t *testing.T) {
+	e := newEnv(t)
+	var saved []SaveEvent
+	e.r.SetOnSave(1<<20, func(ev SaveEvent) { saved = append(saved, ev) })
+	p := e.file("a.txt", "one\n")
+	d := e.open(p)
+	typeIn(d, "two\n")
+
+	if err := os.Chmod(p, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.files.offline, e.files.lostAnswer = true, true
+	if err := e.save(d, (*Document).Save); !errors.Is(err, host.ErrUnanswered) {
+		t.Fatalf("save: %v, want host.ErrUnanswered", err)
+	}
+	if !d.Dirty().Peek() || len(saved) != 0 {
+		t.Fatalf("a save without an answer counts as done: dirty %v, %d save events", d.Dirty().Peek(), len(saved))
+	}
+	e.check(d) // still out of reach: nothing is learned
+	if !d.Dirty().Peek() {
+		t.Fatal("a check that failed settled the save")
+	}
+
+	e.files.offline = false
+	e.check(d)
+	if d.Dirty().Peek() || !d.Buffer().CanUndo() {
+		t.Errorf("once found on the file: dirty %v, can undo %v, want a saved document with its history", d.Dirty().Peek(), d.Buffer().CanUndo())
+	}
+	if len(saved) != 1 || string(saved[0].After) != "one\ntwo\n" || !saved[0].HasBefore || saved[0].Mode != 0o755 {
+		t.Errorf("save events %+v, want one of the text saved, of a file that existed, with the file's mode", saved)
+	}
+	// And what is typed after saves over it without a conflict.
+	typeIn(d, "three\n")
+	if err := e.save(d, (*Document).Save); err != nil {
+		t.Errorf("the next save: %v", err)
+	}
+}
+
+// A save that never reached the file leaves the document as it was, to
+// be saved again; the text typed since the save that did reach it stays
+// unsaved over it.
+func TestSaveLostOrEditedSince(t *testing.T) {
+	t.Run("never arrived", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.file("a.txt", "one\n")
+		d := e.open(p)
+		typeIn(d, "two\n")
+		e.files.offline = true
+		if err := e.save(d, (*Document).Save); !errors.Is(err, host.ErrOffline) {
+			t.Fatalf("save: %v, want host.ErrOffline", err)
+		}
+		e.files.offline = false
+		e.check(d)
+		if !d.Dirty().Peek() {
+			t.Fatal("the document counts as saved")
+		}
+		if err := e.save(d, (*Document).Save); err != nil {
+			t.Fatalf("saving again: %v", err)
+		}
+		if got, _ := os.ReadFile(p); string(got) != "one\ntwo\n" {
+			t.Errorf("the file holds %q", got)
+		}
+	})
+	t.Run("edited since", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.file("a.txt", "one\n")
+		d := e.open(p)
+		typeIn(d, "two\n")
+		e.files.offline, e.files.lostAnswer = true, true
+		if err := e.save(d, (*Document).Save); !errors.Is(err, host.ErrUnanswered) {
+			t.Fatalf("save: %v, want host.ErrUnanswered", err)
+		}
+		typeIn(d, "three\n")
+		e.files.offline = false
+		e.check(d)
+		if !d.Dirty().Peek() || d.Buffer().String() != "one\ntwo\nthree\n" {
+			t.Fatalf("dirty %v with %q, want the text typed since, unsaved", d.Dirty().Peek(), d.Buffer().String())
+		}
+		if err := e.save(d, (*Document).Save); err != nil {
+			t.Errorf("saving it: %v, want no conflict with the document's own save", err)
+		}
+	})
+	// The save after it finds out by itself, before any check does.
+	t.Run("edited and saved at once", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.file("a.txt", "one\n")
+		d := e.open(p)
+		typeIn(d, "two\n")
+		e.files.offline, e.files.lostAnswer = true, true
+		if err := e.save(d, (*Document).Save); !errors.Is(err, host.ErrUnanswered) {
+			t.Fatalf("save: %v, want host.ErrUnanswered", err)
+		}
+		typeIn(d, "three\n")
+		if err := e.save(d, (*Document).Save); !errors.Is(err, host.ErrOffline) {
+			t.Fatalf("saving out of reach: %v, want host.ErrOffline", err)
+		}
+		e.files.offline = false
+		if err := e.save(d, (*Document).Save); err != nil {
+			t.Fatalf("saving once back: %v, want no conflict with the document's own save", err)
+		}
+		if got, _ := os.ReadFile(p); string(got) != "one\ntwo\nthree\n" || d.Dirty().Peek() {
+			t.Errorf("the file holds %q, dirty %v", got, d.Dirty().Peek())
+		}
+	})
+	// The text undone to what the file held before is not the file's
+	// any more: the document is unsaved, and saving it writes.
+	t.Run("undone since", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.file("a.txt", "one\n")
+		d := e.open(p)
+		typeIn(d, "two\n")
+		e.files.offline, e.files.lostAnswer = true, true
+		if err := e.save(d, (*Document).Save); !errors.Is(err, host.ErrUnanswered) {
+			t.Fatalf("save: %v, want host.ErrUnanswered", err)
+		}
+		d.Buffer().Undo()
+		d.Touch()
+		if d.Buffer().String() != "one\n" || !d.Dirty().Peek() {
+			t.Fatalf("%q, dirty %v, want the old text counted as unsaved", d.Buffer().String(), d.Dirty().Peek())
+		}
+		e.files.offline = false
+		if err := e.save(d, (*Document).Save); err != nil {
+			t.Fatalf("saving it: %v", err)
+		}
+		if got, _ := os.ReadFile(p); string(got) != "one\n" || d.Dirty().Peek() {
+			t.Errorf("the file holds %q, dirty %v, want the old text saved", got, d.Dirty().Peek())
+		}
+	})
+	t.Run("changed by another since", func(t *testing.T) {
+		e := newEnv(t)
+		p := e.file("a.txt", "one\n")
+		d := e.open(p)
+		typeIn(d, "two\n")
+		e.files.offline, e.files.lostAnswer = true, true
+		if err := e.save(d, (*Document).Save); !errors.Is(err, host.ErrUnanswered) {
+			t.Fatalf("save: %v, want host.ErrUnanswered", err)
+		}
+		put(t, p, "theirs\n")
+		e.files.offline = false
+		e.check(d)
+		if !d.Dirty().Peek() || d.Buffer().String() != "one\ntwo\n" {
+			t.Fatalf("dirty %v with %q, want the document's text kept, unsaved", d.Dirty().Peek(), d.Buffer().String())
+		}
+		if err := e.save(d, (*Document).Save); !isConflict(err) {
+			t.Errorf("saving it: %v, want a conflict", err)
+		}
+	})
 }

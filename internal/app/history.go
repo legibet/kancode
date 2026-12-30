@@ -262,8 +262,9 @@ func (sess *Session) commitRowView(c git.LogEntry) {
 func (sess *Session) commitCardView(c git.LogEntry) {
 	h := sess.history
 	if _, ok := h.bodies.Peek()[c.OID]; !ok {
-		// The read takes milliseconds, well within the card's fade in, so
-		// the body is there by the time the card is: no placeholder.
+		// No placeholder: on this computer the read takes milliseconds, well
+		// within the card's fade in, and elsewhere the card grows by the
+		// body as it comes.
 		go func() {
 			body, err := sess.repo.CommitBody(sess.ctx, c.OID)
 			if err != nil {

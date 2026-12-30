@@ -2,15 +2,17 @@ package app
 
 import (
 	"cmp"
+	"context"
 	"fmt"
-	"os"
 	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/symbols"
 )
 
@@ -24,6 +26,10 @@ import (
 // worktree for the name: never a guess. Without a folder there is no
 // index, nor a worktree to search: only the editor's own file is looked
 // in.
+
+// definitionDelay is how long a definition is looked for before the quick
+// input says that it waits: a built index answers sooner.
+const definitionDelay = 200 * time.Millisecond
 
 // goToDefinition goes to the definition of the word at offset in tab t's
 // document: a text tab's, or the worktree side of a diff.
@@ -40,79 +46,93 @@ func (sess *Session) goToDefinition(t *Tab, offset int) {
 		return
 	}
 	word := snap.Slice(start, end)
-	path := doc.Path().Peek()
-	name := cmp.Or(path, doc.Name())
+	path, name := doc.Path().Peek(), doc.Name()
 	caret := -1
 	if ed != nil {
 		caret = ed.Cursor()
 	}
-	texts := sess.openTexts()
-	// The other documents whose text may not be their file's, which the
-	// index read: their definitions are where the text has them now.
-	edited := map[string]editor.Snapshot{}
-	for _, d := range sess.win.app.docs.Documents() {
-		if p := d.Path().Peek(); d != doc && d.Dirty().Peek() && within(sess.root, p) && symbols.Supported(p) {
-			edited[p] = d.Buffer().Snapshot()
+	// The documents whose text may not be their file's, which the index
+	// read: their definitions are where the text has them now.
+	texts := map[string]editor.Snapshot{path: snap}
+	for _, d := range sess.machine.docs.Documents() {
+		p := d.Path().Peek()
+		if _, in := sess.relWithin(p); in && d != doc && d.Dirty().Peek() && symbols.Supported(p) {
+			texts[p] = d.Buffer().Snapshot()
 		}
 	}
 	q := sess.win.quick
+	// The user went on: to another session, tab or quick input, or moved
+	// the caret or edited the text.
+	wentOn := func() bool {
+		return sess.win.session.Peek() != sess || q.open.Peek() || ui.Untrack(sess.focused.Peek().active) != t ||
+			buf.Version() != snap.Version() || ed != nil && ed.Cursor() != caret
+	}
 
 	// The first time, the index takes a moment to build: the quick input
 	// says so, and closing it gives up.
-	var waiting *quickMode
-	if !sess.symbolsReady {
-		waiting = &quickMode{
-			placeholder: "Go to the definition of " + word,
-			icon:        icCode,
-			items: func(_ string, done func([]quickItem)) {
-				done([]quickItem{{key: "busy", label: "Indexing symbols…"}})
-			},
+	ctx, cancel := context.WithCancel(sess.ctx)
+	waiting := &quickMode{
+		placeholder: "Go to the definition of " + word,
+		icon:        icCode,
+		items: func(_ string, done func([]quickItem)) {
+			done([]quickItem{{key: "busy", label: "Indexing symbols…"}})
+		},
+		leave: func(bool) { cancel() },
+	}
+	stopTimer := sess.win.ctx.After(definitionDelay, func() {
+		if wentOn() {
+			cancel()
+			return
 		}
 		q.pick(waiting)
-	}
-	sess.whenSymbols(func() {
-		ix := sess.symbols
-		go func() {
-			open := map[string]symbols.Outline{}
-			if o, ok := symbols.ParseOutline(name, snap); ok {
-				open[path] = o
-			}
-			for p, text := range edited {
-				if o, ok := symbols.ParseOutline(p, text); ok {
-					open[p] = o
-				}
-			}
-			defs := ix.Definition(path, word, open)
-			var lines []string
-			if len(defs) > 1 {
-				lines = definitionLines(sess.root, defs, path, snap, texts)
-			}
-			sess.win.native.Update(func() {
-				if waiting != nil {
-					if !q.open.Peek() || q.fixed != waiting {
-						return
-					}
-					q.close(false)
-				}
-				// The user went on: the window or its session changed, the tab
-				// shown, or the caret or the text.
-				if sess.ctx.Err() != nil || sess.win.session.Peek() != sess || ui.Untrack(sess.focused.Peek().active) != t ||
-					buf.Version() != snap.Version() || ed != nil && ed.Cursor() != caret {
-					return
-				}
-				switch len(defs) {
-				case 0:
-					if sess.root != "" {
-						sess.searchWord(word)
-					}
-				case 1:
-					sess.revealDefinition(defs[0], path, ed)
-				default:
-					sess.pickDefinition(word, defs, lines, path, ed)
-				}
-			})
-		}()
 	})
+	wt := sess.wt
+	go func() {
+		open := map[string]symbols.Outline{}
+		for p, text := range texts {
+			// Only an untitled document has no path.
+			if o, ok := symbols.ParseOutline(cmp.Or(p, name), text); ok {
+				open[p] = o
+			}
+		}
+		var defs []host.Definition
+		var err error
+		if wt != nil {
+			defs, err = wt.Definition(ctx, path, word, open)
+		} else {
+			for _, def := range symbols.NewIndex(0).Definition(path, word, open) {
+				defs = append(defs, host.Definition{WorkspaceSymbol: def})
+			}
+		}
+		for i, def := range defs {
+			if text, ok := texts[def.Path]; ok && def.Pos.Line < text.LineCount() {
+				defs[i].Line = text.Line(def.Pos.Line)
+			}
+		}
+		sess.win.native.Update(func() {
+			stopTimer()
+			gaveUp := ctx.Err() != nil
+			if q.fixed == waiting {
+				q.close(false)
+			}
+			cancel()
+			if gaveUp || wentOn() {
+				return
+			}
+			switch {
+			case err != nil:
+				sess.win.showError("Can't look for the definition of "+word, err)
+			case len(defs) == 0:
+				if sess.root != "" {
+					sess.searchWord(word)
+				}
+			case len(defs) == 1:
+				sess.revealDefinition(defs[0].WorkspaceSymbol, path, ed)
+			default:
+				sess.pickDefinition(word, defs, path, ed)
+			}
+		})
+	}()
 }
 
 // diffDefinition takes k, a key the editors of diff tab t left, when it is
@@ -149,14 +169,14 @@ func (sess *Session) revealDefinition(def symbols.WorkspaceSymbol, path string, 
 
 // pickDefinition lists the definitions of word to choose one from: the
 // line of each, and where it is.
-func (sess *Session) pickDefinition(word string, defs []symbols.WorkspaceSymbol, lines []string, path string, ed *editor.State) {
+func (sess *Session) pickDefinition(word string, defs []host.Definition, path string, ed *editor.State) {
 	items := make([]quickItem, len(defs))
 	for i, def := range defs {
 		where := sess.rel(def.Path)
 		if def.Path == "" {
 			where = ed.Label // an untitled document's name
 		}
-		code, hl := codeLine(lines[i], def.Pos.Col, def.Name)
+		code, hl := codeLine(def.Line, def.Pos.Col, def.Name)
 		items[i] = quickItem{
 			key:     fmt.Sprintf("%s:%d", def.Path, def.Offset),
 			label:   code,
@@ -164,7 +184,7 @@ func (sess *Session) pickDefinition(word string, defs []symbols.WorkspaceSymbol,
 			desc:    fmt.Sprintf("%s:%d", where, def.Pos.Line+1),
 			detail:  def.Kind.String(),
 			icon:    kindIcon(def.Kind),
-			accept:  func() { sess.revealDefinition(def, path, ed) },
+			accept:  func() { sess.revealDefinition(def.WorkspaceSymbol, path, ed) },
 		}
 	}
 	sess.win.quick.pick(&quickMode{
@@ -219,39 +239,6 @@ func identifierAt(text editor.Snapshot, offset int, extra string) (start, end in
 		return offset, offset
 	}
 	return ls + a, ls + z
-}
-
-// definitionLines returns the line each definition is on: from text when
-// it is in the file at path, from the open documents' texts (by path
-// relative to root), else from the files. It runs off the main thread.
-func definitionLines(root string, defs []symbols.WorkspaceSymbol, path string, text editor.Snapshot, texts map[string]editor.Snapshot) []string {
-	out := make([]string, len(defs))
-	files := map[string][]string{}
-	for i, def := range defs {
-		n := def.Pos.Line
-		t, ok := text, def.Path == path
-		if !ok {
-			if rel, in := relWithin(root, def.Path); in {
-				t, ok = texts[rel]
-			}
-		}
-		if ok {
-			if n < t.LineCount() {
-				out[i] = t.Line(n)
-			}
-			continue
-		}
-		lines, read := files[def.Path]
-		if !read {
-			data, _ := os.ReadFile(def.Path)
-			lines = strings.Split(string(data), "\n")
-			files[def.Path] = lines
-		}
-		if n < len(lines) {
-			out[i] = strings.TrimSuffix(lines[n], "\r")
-		}
-	}
-	return out
 }
 
 // codeLine makes a definition's line a row's label: trimmed, with name

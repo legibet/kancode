@@ -2,10 +2,10 @@ package app
 
 import (
 	"fmt"
-	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -169,7 +169,7 @@ func (w *Window) projectBar() {
 		if sess := w.session.Get(); sess.root != main {
 			worktree = sess.name
 		}
-		return filepath.Base(main), worktree
+		return w.machine.paths.Base(main), worktree
 	}
 	row := ui.Row().Style(projectRow)
 	row.Children(func() {
@@ -181,7 +181,7 @@ func (w *Window) projectBar() {
 				}
 				return project
 			}).
-			Tooltip(func() string { return abbreviateHome(w.session.Get().root) }).
+			Tooltip(func() string { return w.machine.abbreviateHome(w.session.Get().root) }).
 			OnClick(func() {
 				if !open.Peek() {
 					w.refreshWorktrees()
@@ -242,17 +242,26 @@ func (w *Window) projectLists(done func()) {
 		ui.Box().Style(menuSeparator)
 	})
 	// The folders of those remembered are looked for off the main thread,
-	// as Open Recent does.
+	// as Open Recent does, all at once: each may wait for its disk.
 	recent := ui.NewSignalFunc([]recentProject(nil), nil)
 	all := slices.DeleteFunc(w.app.recentProjects(w), func(p recentProject) bool { return p.key == w.projectKey() })
+	m, ctx := w.app.local, w.session.Peek().ctx
 	go func() {
-		var there []recentProject
-		for _, p := range all {
-			if dir, ok := projectDir(p.key, p.path); ok {
-				p.path = dir
-				if there = append(there, p); len(there) == 8 {
-					break
+		dirs := make([]string, len(all)) // "" for a project gone
+		var wg sync.WaitGroup
+		for i, p := range all {
+			wg.Go(func() {
+				if dir, err := m.ProjectDir(ctx, p.key, p.path); err == nil {
+					dirs[i] = dir
 				}
+			})
+		}
+		wg.Wait()
+		var there []recentProject
+		for i, p := range all {
+			if dirs[i] != "" && len(there) < 8 {
+				p.path = dirs[i]
+				there = append(there, p)
 			}
 		}
 		w.native.Update(func() { recent.Set(there) })
@@ -266,7 +275,7 @@ func (w *Window) projectLists(done func()) {
 				done()
 				w.switchProject(p.path, newWindow)
 			}
-			ui.Row().Style(menuItem).Role(ui.RoleButton).Focusable().Label(p.name).Tooltip(abbreviateHome(p.path)).
+			ui.Row().Style(menuItem).Role(ui.RoleButton).Focusable().Label(p.name).Tooltip(m.abbreviateHome(p.path)).
 				OnClick(func() { open(ui.Current().Modifiers() == ui.Cmd) }).
 				OnKey(func(ev ui.KeyEvent) bool {
 					if ev.Key == ui.KeyEnter && ev.Mods == ui.Cmd {
@@ -304,7 +313,7 @@ func (w *Window) worktreeList(done func()) {
 		})
 	})
 	ui.For(w.worktrees, func(wt git.Worktree) string { return wt.Path }, func(wt git.Worktree) {
-		row := ui.Row().Style(worktreeRow).Role(ui.RoleButton).Focusable().Tooltip(wt.Path).Label(filepath.Base(wt.Path))
+		row := ui.Row().Style(worktreeRow).Role(ui.RoleButton).Focusable().Tooltip(wt.Path).Label(w.machine.paths.Base(wt.Path))
 		if wt.Prunable {
 			row.Disabled(true)
 		} else {
@@ -320,7 +329,7 @@ func (w *Window) worktreeList(done func()) {
 				})
 			})
 			ui.Column().Style(s.Gap(1), s.MinWidth(0), s.Grow(1)).Children(func() {
-				ui.Text(filepath.Base(wt.Path)).Style(label, ellipsis)
+				ui.Text(w.machine.paths.Base(wt.Path)).Style(label, ellipsis)
 				ui.Text(worktreeDesc(wt)).Style(small, muted, ellipsis)
 			})
 		})
@@ -358,7 +367,7 @@ func (sess *Session) removedNote() {
 			return ""
 		}, func(other string) {
 			if other != "" {
-				ui.Button("Switch to "+filepath.Base(other)).Style(s.MarginTop(10), s.Height(24), s.FontSize(11.5)).
+				ui.Button("Switch to "+w.machine.paths.Base(other)).Style(s.MarginTop(10), s.Height(24), s.FontSize(11.5)).
 					OnClick(func() { w.switchTo(other, nil) })
 			}
 		})
@@ -384,7 +393,7 @@ func (w *Window) pickWorktree() {
 		items: func(query string, done func([]quickItem)) {
 			var items []quickItem
 			for _, wt := range w.worktrees.Peek() {
-				it := quickItem{key: wt.Path, label: filepath.Base(wt.Path), desc: worktreeDesc(wt), icon: icFolder}
+				it := quickItem{key: wt.Path, label: w.machine.paths.Base(wt.Path), desc: worktreeDesc(wt), icon: icFolder}
 				switch {
 				case wt.Path == w.session.Peek().root:
 					it.icon = icCheck

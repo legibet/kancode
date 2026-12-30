@@ -1,11 +1,9 @@
 package app
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"path"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
@@ -160,11 +158,17 @@ func (sess *Session) compareMenu(done func()) {
 func (sess *Session) pickCompareTarget() {
 	repo := sess.repo
 	var refs *git.Refs
+	var list func() // lists the latest query's rows
+	reading := false
 	sess.win.quick.pick(&quickMode{
 		placeholder: "Compare with a branch, tag or commit",
 		icon:        icGitCompare,
 		items: func(query string, done func([]quickItem)) {
-			list := func() {
+			list = func() {
+				if refs == nil {
+					done(nil)
+					return
+				}
 				var items []quickItem
 				if isCommitID(query) {
 					c := query
@@ -188,14 +192,17 @@ func (sess *Session) pickCompareTarget() {
 				list()
 				return
 			}
+			if reading {
+				return // the read under way lists them
+			}
+			reading = true
 			go func() {
 				r, err := repo.Refs(sess.ctx)
 				sess.win.native.Update(func() {
-					if err != nil {
-						done(nil)
-						return
+					reading = false
+					if err == nil {
+						refs = r
 					}
-					refs = r
 					list()
 				})
 			}()
@@ -277,8 +284,9 @@ func (sess *Session) targetAheadCard(c *git.Comparison, target string) {
 	if st := sess.status.Peek(); st != nil && st.Branch.Name != "" {
 		back = "refs/heads/" + st.Branch.Name
 	}
-	msg += fmt.Sprintf(" Review its changes in %s, compared with “%s”.", filepath.Base(other), shortRef(back))
-	sess.compareCard(icInfo, s.Palette.Accent, msg, "Compare in "+filepath.Base(other), func() {
+	name := sess.machine.paths.Base(other)
+	msg += fmt.Sprintf(" Review its changes in %s, compared with “%s”.", name, shortRef(back))
+	sess.compareCard(icInfo, s.Palette.Accent, msg, "Compare in "+name, func() {
 		sess.win.switchThen(other, nil, func(o *Session) { o.setCompare(back) })
 	})
 }
@@ -339,7 +347,7 @@ func (sess *Session) compareList() {
 	}
 	ui.Show(func() bool { return len(changes.Get()) > 0 }, func() {
 		list := ui.List(changes, key, func(ch git.Change, lr ui.ListRow) {
-			abs := filepath.Join(sess.root, filepath.FromSlash(ch.Path))
+			abs := sess.abs(ch.Path)
 			name, dir := path.Base(ch.Path), path.Dir(ch.Path)
 			if dir == "." {
 				dir = ""
@@ -375,12 +383,4 @@ func (sess *Session) compareList() {
 			emptyNote("No changes", "The working tree matches the merge base.")
 		})
 	})
-}
-
-// compareRead runs the comparison for refreshGit, off the main thread.
-func compareRead(ctx context.Context, repo *git.Repo, target string) (*git.Comparison, error) {
-	if target == "" {
-		return nil, nil
-	}
-	return repo.Compare(ctx, target)
 }

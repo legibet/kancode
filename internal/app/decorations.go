@@ -3,7 +3,6 @@ package app
 import (
 	"errors"
 	"path"
-	"path/filepath"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -76,6 +75,7 @@ type indexBase struct {
 	blob   git.Blob
 	ready  bool // read, and in the index
 	listed bool // the file had a status entry at the last refresh
+	gen    int  // of the latest read, whose result alone counts
 }
 
 // attachBase gives a text tab's editor the gutter marks of its changes
@@ -86,7 +86,7 @@ func (sess *Session) attachBase(t *Tab) {
 	if t.editor == nil {
 		return
 	}
-	rel, ok := relWithin(sess.root, t.filePath())
+	rel, ok := sess.relWithin(t.filePath())
 	inRepo := sess.repo != nil && ok && rel != ""
 	t.editor.ChangeColumn, t.editor.DiffBase = inRepo, nil
 	if !inRepo {
@@ -107,37 +107,45 @@ func (sess *Session) attachBase(t *Tab) {
 // loadBase reads the index's version of rel into its base, and gives it
 // to the editors of the file.
 func (sess *Session) loadBase(rel string, b *indexBase) {
-	repo, ctx := sess.repo, sess.ctx
+	b.gen++
+	repo, ctx, gen := sess.repo, sess.ctx, b.gen
 	go func() {
 		c, err := repo.ReadIndex(ctx, rel)
-		sess.win.native.Update(func() {
-			switch {
-			case errors.Is(err, git.ErrPathNotFound):
-				b.ready = false
-			case err != nil:
-				return
-			default:
-				f, text := document.Decode(path.Base(rel), c.Data)
-				b.blob, b.enc = c.Blob, f.Encoding
-				b.ready = f.Kind == document.Text && c.Filter == ""
-				if b.ready && b.buf.String() != text {
-					b.buf.Reset(text)
-				}
-			}
-			abs := filepath.Join(sess.root, filepath.FromSlash(rel))
-			sess.eachTab(func(t *Tab) {
-				if t.editor == nil || t.filePath() != abs {
-					return
-				}
-				if b.ready {
-					t.editor.DiffBase = b.buf
-				} else {
-					t.editor.DiffBase = nil
-				}
-				t.editor.Refresh()
-			})
-		})
+		sess.win.native.Update(func() { sess.showBase(rel, b, gen, c, err) })
 	}()
+}
+
+// showBase takes in what read gen of a base found, unless a later one
+// runs, or the base was forgotten meanwhile and the file may have another.
+func (sess *Session) showBase(rel string, b *indexBase, gen int, c *git.Content, err error) {
+	if sess.bases[rel] != b || b.gen != gen {
+		return
+	}
+	switch {
+	case errors.Is(err, git.ErrPathNotFound):
+		b.ready = false
+	case err != nil:
+		return
+	default:
+		f, text := document.Decode(path.Base(rel), c.Data)
+		b.blob, b.enc = c.Blob, f.Encoding
+		b.ready = f.Kind == document.Text && c.Filter == ""
+		if b.ready && b.buf.String() != text {
+			b.buf.Reset(text)
+		}
+	}
+	abs := sess.abs(rel)
+	sess.eachTab(func(t *Tab) {
+		if t.editor == nil || t.filePath() != abs {
+			return
+		}
+		if b.ready {
+			t.editor.DiffBase = b.buf
+		} else {
+			t.editor.DiffBase = nil
+		}
+		t.editor.Refresh()
+	})
 }
 
 // refreshBases reads again the bases whose index version moved, as the
@@ -146,7 +154,7 @@ func (sess *Session) refreshBases(st *git.Status) {
 	open := map[string]bool{}
 	sess.eachTab(func(t *Tab) {
 		if t.editor != nil {
-			if rel, ok := relWithin(sess.root, t.filePath()); ok {
+			if rel, ok := sess.relWithin(t.filePath()); ok {
 				open[rel] = true
 			}
 		}

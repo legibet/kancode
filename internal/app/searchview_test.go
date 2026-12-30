@@ -1,11 +1,18 @@
 package app
 
 import (
+	"context"
+	"fmt"
+	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/legibet/kancode/internal/host"
+	"github.com/legibet/kancode/internal/local"
 	"github.com/legibet/kancode/internal/search"
 )
 
@@ -24,6 +31,103 @@ func TestSplitGlobs(t *testing.T) {
 		if got := splitGlobs(tc.in); !slices.Equal(got, tc.want) {
 			t.Errorf("splitGlobs(%q) = %q, want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+// A search looks in the text of the open documents rather than in their
+// files, and in the other files on disk, for no more matches in all than
+// the limit. One started before the worktree is first listed does too,
+// and leaves out documents of files not listed all the same.
+func TestSearchWorktree(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(text), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("disk.txt", "foo\n")
+	write("gone.txt", "foo\n")
+	write("typed.txt", "bar\n")
+	wt := local.New().Worktree(dir, nil)
+	defer wt.Close()
+	q := search.Query{Pattern: "foo", CaseSensitive: true}
+	m := compile(t, q)
+	run := func(texts map[string]string) (map[string]int, bool) {
+		t.Helper()
+		open := map[string]editor.Snapshot{}
+		for rel, text := range texts {
+			open[rel] = editor.NewBuffer(text).Snapshot()
+		}
+		found := map[string]int{}
+		limitHit, err := searchWorktree(context.Background(), wt, q, m, host.SearchOptions{}, open, func(fm search.FileMatches) {
+			found[fm.Path] += len(fm.Matches)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return found, limitHit
+	}
+
+	if wt.Files().Ready {
+		t.Fatal("listed before the first search")
+	}
+	found, limitHit := run(map[string]string{"gone.txt": "bar\n", "typed.txt": "foo foo\n", "unlisted.txt": "foo\n"})
+	if want := map[string]int{"disk.txt": 1, "typed.txt": 2}; !maps.Equal(found, want) || limitHit {
+		t.Errorf("found %v, limit hit %v; want %v", found, limitHit, want)
+	}
+
+	found, limitHit = run(map[string]string{
+		"gone.txt":  strings.Repeat("foo\n", search.DefaultMaxResults-1),
+		"typed.txt": strings.Repeat("foo\n", search.DefaultMaxResults-1),
+	})
+	n := 0
+	for _, c := range found {
+		n += c
+	}
+	if n != search.DefaultMaxResults || !limitHit {
+		t.Errorf("found %d matches, limit hit %v; want %d", n, limitHit, search.DefaultMaxResults)
+	}
+}
+
+// Replacing in more files than are replaced in at once saves them all,
+// but the matches whose text changed since the search, and counts both.
+func TestReplaceFiles(t *testing.T) {
+	sess := testSession(t)
+	st := sess.searchState()
+	st.matcher = compile(t, search.Query{Pattern: "foo", Replace: "bar"})
+	const n = 3*replaceAtOnce + 1
+	var files []*fileResult
+	for i := range n {
+		name, text := fmt.Sprintf("%02d.txt", i), "foo foo\n"
+		files = append(files, &fileResult{path: name, matches: st.matcher.Find([]byte(text), 0)})
+		if i == 0 {
+			text = "gone\n"
+		}
+		if err := os.WriteFile(filepath.Join(sess.root, name), []byte(text), 0o666); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st.results.Set(files)
+	st.replaceFiles(files, -1, true)
+	wait(t, sess, func() bool { return !st.replacing.Peek() })
+
+	if got, want := st.notice.Peek(), replaceNotice(2*(n-1), n-1, 2); got != want {
+		t.Errorf("notice = %q, want %q", got, want)
+	}
+	if left := st.results.Peek(); len(left) != 0 {
+		t.Errorf("%d files left in the results", len(left))
+	}
+	for i, f := range files {
+		want := "bar bar\n"
+		if i == 0 {
+			want = "gone\n"
+		}
+		if got, err := os.ReadFile(filepath.Join(sess.root, f.path)); err != nil || string(got) != want {
+			t.Errorf("%s = %q, %v; want %q", f.path, got, err, want)
+		}
+	}
+	if docs := sess.machine.docs.Documents(); len(docs) != 0 {
+		t.Errorf("%d documents still held", len(docs))
 	}
 }
 

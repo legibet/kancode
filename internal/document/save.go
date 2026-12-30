@@ -1,22 +1,32 @@
 package document
 
 import (
-	"crypto/sha256"
+	"context"
 	"errors"
-	"io/fs"
-	"os"
-	"path/filepath"
 	"time"
 
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/legibet/kancode/internal/host"
 )
 
 var errClosed = errors.New("document: released")
 
+// unsureSave is a save that may have reached the file: the connection
+// to the file's host was lost under it.
+type unsureSave struct {
+	hash  host.Hash // of what it wrote
+	snap  editor.Snapshot
+	event SaveEvent // what it would have told, but the path and mode
+}
+
 // Save writes the document to its file, after checking that the file is
 // as the document last read or wrote it: if not, it fails with a
-// *ConflictError. A deleted file is created anew, unless it appeared
-// meanwhile, a conflict too. Saves of a document run one at a time, each
+// *host.ConflictError, and the caller offers to compare (Disk) and to
+// overwrite (Overwrite). A deleted file is created anew, unless it
+// appeared meanwhile, a conflict too. A save that fails with
+// host.ErrUnanswered may have reached the file all the same: the
+// document counts as unsaved until the file is next read, by a check or
+// by the save after it, which tells. Saves of a document run one at a time, each
 // writing the text as it is when it starts; edits made while it writes
 // leave the document dirty. A document without unsaved changes, whose
 // file exists, saves nothing.
@@ -64,41 +74,100 @@ func (d *Document) save(check bool, source SaveSource, done func(error)) {
 			done(err)
 			next()
 		}
-		// A restore must still run the checked write even when the restored
-		// buffer matches the document's old baseline: the file on disk may
-		// have changed externally meanwhile.
-		if d.closed || (source != SaveRestore && !d.updateDirty() && !d.deleted.Peek()) {
-			// Nothing to write; done still runs after Save returns.
-			d.r.post(func() { finish(nil) })
+		// Whether a save before this one reached the file is found out
+		// first: the file is then one the document wrote, not one that
+		// changed under it.
+		if d.unsure != nil && !d.closed {
+			path, before, unless := d.key, stampOf(d.buf), d.unsureUnless()
+			go func() {
+				f := d.r.readDisk(path, unless)
+				d.r.post(func() {
+					if f.err != nil {
+						finish(f.err)
+						return
+					}
+					d.applyDisk(f, before)
+					d.write(check, source, finish)
+				})
+			}()
 			return
 		}
-		snap := d.buf.Snapshot()
-		path, base, enc, maxBefore := d.key, d.base, d.format.Peek().Encoding, d.r.maxBefore
-		go func() {
-			data := Encode(snap, enc)
-			nb, prev, hasPrev, mode, err := writeFile(path, data, base, check, maxBefore)
-			now := time.Now().UTC()
-			d.r.post(func() {
-				if err == nil {
-					if !d.closed {
-						d.wrote(nb, snap)
-					}
-					if d.r.onSave != nil {
-						d.r.onSave(SaveEvent{
-							Path:      path,
-							Source:    source,
-							HasBefore: hasPrev,
-							Before:    prev,
-							After:     data,
-							Mode:      mode,
-							Time:      now,
-						})
-					}
-				}
-				finish(err)
-			})
-		}()
+		d.write(check, source, finish)
 	})
+}
+
+// write is a save's turn: it writes the document's text as it is now and
+// calls finish with the outcome.
+func (d *Document) write(check bool, source SaveSource, finish func(error)) {
+	// A restore must still run the checked write even when the restored
+	// buffer matches the document's old baseline: the file on disk may
+	// have changed externally meanwhile.
+	if d.closed || (source != SaveRestore && !d.updateDirty() && !d.deleted.Peek()) {
+		// Nothing to write; done still runs after Save returns.
+		d.r.post(func() { finish(nil) })
+		return
+	}
+	snap := d.buf.Snapshot()
+	path, base, enc, maxBefore := d.key, d.base, d.format.Peek().Encoding, d.r.maxBefore
+	go func() {
+		data := Encode(snap, enc)
+		w, err := d.r.files.WriteFile(context.Background(), host.Write{
+			Path: path, Data: data,
+			Check: check, Base: host.Base{Exists: base.exists, Hash: base.hash},
+			MaxBefore: maxBefore,
+		})
+		event := SaveEvent{
+			Path:      path,
+			Source:    source,
+			HasBefore: w.Replaced,
+			Before:    before(w),
+			After:     data,
+			Mode:      w.Mode,
+			Time:      time.Now().UTC(),
+		}
+		d.r.post(func() {
+			switch {
+			case err == nil:
+				if !d.closed {
+					d.wrote(writtenBase(w, data), snap)
+				}
+				if d.r.onSave != nil {
+					d.r.onSave(event)
+				}
+			case errors.Is(err, host.ErrUnanswered) && !d.closed:
+				// What it replaced is not known: the file existed, or
+				// the save would have been of a deleted one.
+				event.HasBefore = base.exists
+				d.unsure = &unsureSave{hash: host.HashOf(data), snap: snap, event: event}
+				d.updateDirty()
+			}
+			finish(err)
+		})
+	}()
+}
+
+// unsureUnless returns the hash that spares reading the file's content
+// to learn whether the unsure save reached it: the save's, unless the
+// content is needed for a disk buffer.
+func (d *Document) unsureUnless() host.Hash {
+	if d.disk != nil {
+		return host.Hash{}
+	}
+	return d.unsure.hash
+}
+
+// before returns the content a write replaced for a SaveEvent: nil when
+// it isn't known, and never nil when it is, were the file empty.
+func before(w host.Written) []byte {
+	if w.BeforeKnown && w.Before == nil {
+		return []byte{}
+	}
+	return w.Before
+}
+
+// writtenBase returns what is known of a file just written with data.
+func writtenBase(w host.Written, data []byte) baseline {
+	return baseline{exists: true, mtime: w.ModTime, size: int64(len(data)), hash: host.HashOf(data)}
 }
 
 // wrote notes that the file now holds snap, the buffer's text as the save
@@ -145,29 +214,22 @@ func (d *Document) SaveAs(path string, done func(*Document, error)) {
 		snap := d.buf.Snapshot()
 		enc, maxBefore := d.format.Peek().Encoding, d.r.maxBefore
 		go func() {
-			key, err := Canonical(path)
-			var data, prev []byte
-			var hasPrev bool
-			var mode fs.FileMode
-			var nb baseline
-			if err == nil {
-				data = Encode(snap, enc)
-				nb, prev, hasPrev, mode, err = writeFile(key, data, baseline{}, false, maxBefore)
-			}
+			data := Encode(snap, enc)
+			w, err := d.r.files.WriteFile(context.Background(), host.Write{Path: path, Data: data, MaxBefore: maxBefore})
 			now := time.Now().UTC()
 			d.r.post(func() {
 				var to *Document
 				if err == nil {
-					to = d.savedAs(key, nb, snap)
+					to = d.savedAs(w.Path, writtenBase(w, data), snap)
 					to.refs++
 					if d.r.onSave != nil {
 						d.r.onSave(SaveEvent{
-							Path:      key,
+							Path:      w.Path,
 							Source:    SaveManual,
-							HasBefore: hasPrev,
-							Before:    prev,
+							HasBefore: w.Replaced,
+							Before:    before(w),
 							After:     data,
-							Mode:      mode,
+							Mode:      w.Mode,
 							Time:      now,
 						})
 					}
@@ -196,168 +258,7 @@ func (d *Document) savedAs(key string, nb baseline, snap editor.Snapshot) *Docum
 	}
 	d.moveTo(key)
 	d.removed.Set(false)
+	d.unsure = nil // of the file it was
 	d.wrote(nb, snap)
 	return d
-}
-
-// writeFile writes data to the file at path and returns the new base.
-// With check, it first reads the file and fails with a *ConflictError
-// unless it is as base says. A missing file is created exclusively.
-// An existing one is replaced atomically, through a temporary file in
-// its directory renamed over it, so that a failed write leaves the file
-// as it was and no one reads it half written; a file with several hard
-// links, or whose owner the temporary file can't take, is written in
-// place instead, as replacing it would split the links or change its
-// owner. A symlink is written through, to its target.
-func writeFile(path string, data []byte, base baseline, check bool, maxBefore int) (baseline, []byte, bool, fs.FileMode, error) {
-	target := path
-	if t, err := Canonical(path); err == nil {
-		target = t
-	}
-	var prev []byte
-	var hasPrev bool
-	readBounded := func(info fs.FileInfo) {
-		hasPrev = true
-		if maxBefore > 0 && info.Size() <= int64(maxBefore) {
-			if cur, rerr := os.ReadFile(target); rerr == nil && len(cur) <= maxBefore {
-				prev = cur
-			}
-		}
-	}
-	info, err := os.Stat(target)
-	switch {
-	case errors.Is(err, fs.ErrNotExist):
-		err = createFile(target, data)
-		if errors.Is(err, fs.ErrExist) && check {
-			return baseline{}, nil, false, 0, &ConflictError{Path: path}
-		}
-		if errors.Is(err, fs.ErrExist) {
-			// Overwriting a file that appeared since the Stat.
-			if info, err = os.Stat(target); err == nil {
-				readBounded(info)
-				err = replaceFile(target, info, data)
-			}
-		}
-	case err != nil:
-	case !info.Mode().IsRegular():
-		err = &fs.PathError{Op: "write", Path: path, Err: errNotRegular}
-	case check:
-		var cur []byte
-		if cur, err = os.ReadFile(target); err == nil && (!base.exists || sha256.Sum256(cur) != base.hash) {
-			return baseline{}, nil, false, 0, &ConflictError{Path: path}
-		}
-		if err == nil {
-			hasPrev = true
-			if maxBefore > 0 && len(cur) <= maxBefore {
-				prev = cur
-			}
-			err = replaceFile(target, info, data)
-		}
-	default:
-		readBounded(info)
-		err = replaceFile(target, info, data)
-	}
-	if err != nil {
-		return baseline{}, nil, false, 0, err
-	}
-	info, err = os.Stat(target)
-	if err != nil {
-		return baseline{}, nil, false, 0, err
-	}
-	return baseline{exists: true, mtime: info.ModTime(), size: int64(len(data)), hash: sha256.Sum256(data)}, prev, hasPrev, info.Mode().Perm(), nil
-}
-
-// createFile creates the file at path, which must not exist, with data.
-// It never creates the directory, gone with a removed worktree or a
-// branch switch.
-func createFile(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o666)
-	if err != nil {
-		return err
-	}
-	if err := writeSync(f, data); err != nil {
-		os.Remove(path)
-		return err
-	}
-	return nil
-}
-
-// replaceFile replaces the file at path, which info describes, with data.
-func replaceFile(path string, info fs.FileInfo, data []byte) error {
-	// A file the user may not write stays as it is, which renaming over it
-	// would not ask.
-	f, err := os.OpenFile(path, os.O_WRONLY, 0)
-	if err != nil {
-		return err
-	}
-	n := links(f)
-	f.Close()
-	uid, _ := owner(info)
-	if euid := os.Geteuid(); n > 1 || uid != euid && euid != 0 {
-		return writeInPlace(path, data)
-	}
-	// A short name, which a file's name near the limit still leaves room
-	// for.
-	f, err = os.CreateTemp(filepath.Dir(path), ".kancode-*")
-	if errors.Is(err, fs.ErrPermission) {
-		// A writable file in a directory that isn't.
-		return writeInPlace(path, data)
-	}
-	if err != nil {
-		return err
-	}
-	tmp := f.Name()
-	if !adopt(f, info) {
-		f.Close()
-		os.Remove(tmp)
-		return writeInPlace(path, data)
-	}
-	if err := writeSync(f, data); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return nil
-}
-
-// adopt gives the temporary file f the owner and permission bits of the
-// file info describes, and reports whether it could: the file's group
-// may be one its owner isn't in, and some volumes keep neither.
-func adopt(f *os.File, info fs.FileInfo) bool {
-	t, err := f.Stat()
-	if err != nil {
-		return false
-	}
-	uid, gid := owner(info)
-	if tuid, tgid := owner(t); (tuid != uid || tgid != gid) && f.Chown(uid, gid) != nil {
-		return false
-	}
-	// After Chown, which may clear the setuid and setgid bits.
-	return f.Chmod(info.Mode()&(fs.ModePerm|fs.ModeSetuid|fs.ModeSetgid|fs.ModeSticky)) == nil
-}
-
-// writeInPlace truncates the file at path and writes data into it, which
-// keeps its inode, links and owner, but leaves it cut short if the write
-// fails.
-func writeInPlace(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
-		return err
-	}
-	return writeSync(f, data)
-}
-
-// writeSync writes data to f, flushes it to the disk, and closes f.
-func writeSync(f *os.File, data []byte) error {
-	_, err := f.Write(data)
-	if err == nil {
-		err = f.Sync()
-	}
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	return err
 }

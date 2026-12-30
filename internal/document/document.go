@@ -4,6 +4,11 @@
 // conflict detection, reloading on external changes, and Hot Exit
 // backups. See docs/documents.md.
 //
+// A Registry holds the documents of one host's files (package host),
+// which it reads and writes through the host: this machine's, or those
+// of a machine reached over SSH, whose documents stay open, edited and
+// backed up here while the connection is down.
+//
 // # Threading
 //
 // A Registry and its documents belong to the main thread: call their
@@ -31,13 +36,11 @@
 package document
 
 import (
-	"crypto/sha256"
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -45,6 +48,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
+	"github.com/legibet/kancode/internal/host"
 )
 
 // SaveSource distinguishes ordinary saves from history restores so local
@@ -70,6 +74,8 @@ type SaveEvent struct {
 // Registry holds the open documents, at most one per file.
 type Registry struct {
 	post        func(func())
+	files       host.Files
+	paths       host.Paths
 	backupDir   string
 	backupDelay time.Duration
 	// docs are the open documents by key: the canonical path of a file's,
@@ -92,10 +98,12 @@ type Registry struct {
 	onMove    func(from, to string)
 }
 
-// NewRegistry returns an empty registry. post runs a function on the main
-// thread, later; backupDir is where Hot Exit backups go, none when empty.
-func NewRegistry(post func(func()), backupDir string) *Registry {
-	return &Registry{post: post, backupDir: backupDir, backupDelay: time.Second, docs: map[string]*Document{}}
+// NewRegistry returns an empty registry of the documents of a host's
+// files, whose paths have the form paths. post runs a function on the
+// main thread, later; backupDir is where Hot Exit backups go, none when
+// empty.
+func NewRegistry(post func(func()), files host.Files, paths host.Paths, backupDir string) *Registry {
+	return &Registry{post: post, files: files, paths: paths, backupDir: backupDir, backupDelay: time.Second, docs: map[string]*Document{}}
 }
 
 // SetOnSave installs a hook called on the main thread after a document
@@ -129,6 +137,10 @@ type Document struct {
 
 	// base is what the file on disk was when last read or written.
 	base baseline
+	// unsure is the save whose answer never came, as the connection to
+	// the file's host was lost under it: the file may hold it, which
+	// reading it next tells. The document counts as unsaved until then.
+	unsure *unsureSave
 	// unsynced says the text the buffer counts as saved (which
 	// Buffer.Modified compares with) is not the file's: the document was
 	// restored from a backup.
@@ -148,7 +160,7 @@ type Document struct {
 	// holds, zero while it is empty for a file deleted or not read yet.
 	disk     *editor.Buffer
 	diskRefs int
-	diskHash [sha256.Size]byte
+	diskHash host.Hash
 
 	backup backupState
 }
@@ -160,7 +172,7 @@ type baseline struct {
 	size   int64
 	// hash is of the bytes on disk, kept when the file is deleted so that
 	// it coming back as it was changes nothing.
-	hash [sha256.Size]byte
+	hash host.Hash
 }
 
 // stamp tells whether a buffer changed: Version changes with every edit
@@ -183,61 +195,47 @@ var (
 	ErrReadOnly = errors.New("document: the document is read-only")
 )
 
-var errNotRegular = errors.New("not a regular file")
-
-// ConflictError is a save that found the file on disk changed since the
-// document last read or wrote it. The caller offers to compare (Disk)
-// and to overwrite (Overwrite).
-type ConflictError struct {
-	Path string
-}
-
-func (e *ConflictError) Error() string {
-	return fmt.Sprintf("document: %s changed on disk since it was last read", e.Path)
-}
-
 // Open opens the document of the file at path, or finds it open, and
 // retains it for the caller. A file that doesn't exist is an error
 // satisfying errors.Is(err, fs.ErrNotExist).
-func (r *Registry) Open(path string, done func(*Document, error)) {
-	go func() {
-		key, err := Canonical(path)
-		r.post(func() {
-			switch d := r.docs[key]; {
-			case r.moving > 0:
-				r.deferred = append(r.deferred, func() { r.Open(path, done) })
-			case err != nil:
-				done(nil, err)
-			case d != nil:
-				d.refs++
-				done(d, nil)
-			default:
-				r.load(key, done)
-			}
-		})
-	}()
-}
+//
+// One read tells the file's identity and brings its content. A path
+// that is an open document's is most often that document's file: it is
+// read without its content unless it changed since the document read it.
+func (r *Registry) Open(path string, done func(*Document, error)) { r.open(path, true, done) }
 
-// load reads the file at key and opens its document.
-func (r *Registry) load(key string, done func(*Document, error)) {
+func (r *Registry) open(path string, known bool, done func(*Document, error)) {
+	var unless host.Hash
+	if d := r.docs[path]; known && d != nil && d.name == "" && d.base.exists {
+		unless = d.base.hash
+	}
 	go func() {
-		f := readDisk(key)
-		if f.err == nil && !f.base.exists {
-			f.err = &fs.PathError{Op: "open", Path: key, Err: fs.ErrNotExist}
-		}
+		f, err := r.files.ReadFile(context.Background(), path, unless)
 		r.post(func() {
 			if r.moving > 0 {
 				// It may have moved as it was read: read it again after.
-				r.deferred = append(r.deferred, func() { r.Open(key, done) })
+				r.deferred = append(r.deferred, func() { r.Open(path, done) })
 				return
 			}
-			if f.err != nil {
-				done(nil, f.err)
+			if err != nil {
+				done(nil, err)
 				return
 			}
-			d := r.docs[key] // opened meanwhile
-			if d == nil {
-				d = r.add(key, "", editor.NewBuffer(f.text), f.format, f.base)
+			d := r.docs[f.Path]
+			switch {
+			case d != nil:
+				// Open, were its file deleted.
+			case !f.Exists:
+				done(nil, &fs.PathError{Op: "open", Path: f.Path, Err: fs.ErrNotExist})
+				return
+			case f.Same:
+				// The document closed meanwhile, or the path now names
+				// another file of the same content: read it whole.
+				r.open(path, false, done)
+				return
+			default:
+				df := decodeDisk(f)
+				d = r.add(f.Path, "", editor.NewBuffer(df.text), df.format, df.base)
 			}
 			d.refs++
 			done(d, nil)
@@ -283,15 +281,15 @@ func (r *Registry) add(key, name string, buf *editor.Buffer, f Format, base base
 		saving:  ui.NewSignal(false),
 		version: ui.NewSignal(buf.Version()),
 	}
-	buf.SetLanguage(languageOf(key, buf))
+	buf.SetLanguage(r.languageOf(key, buf))
 	r.docs[key] = d
 	return d
 }
 
 // languageOf returns the language of a document's text: its file's, by
 // the name, else its first line's, as "#!/bin/sh" says.
-func languageOf(key string, buf *editor.Buffer) *editor.Language {
-	return editor.LanguageForText(filepath.Base(key), buf.Snapshot().Line(0))
+func (r *Registry) languageOf(key string, buf *editor.Buffer) *editor.Language {
+	return editor.LanguageForText(r.paths.Base(key), buf.Snapshot().Line(0))
 }
 
 // moveTo makes the document the file at key's, as it moves or is saved
@@ -303,7 +301,7 @@ func (d *Document) moveTo(key string) {
 	}
 	d.key, d.name = key, ""
 	d.r.docs[key] = d
-	d.buf.SetLanguage(languageOf(key, d.buf))
+	d.buf.SetLanguage(d.r.languageOf(key, d.buf))
 	d.path.Set(key)
 }
 
@@ -319,7 +317,7 @@ func (r *Registry) Documents() []*Document {
 // canonical path, as a watch hints that something there changed.
 func (r *Registry) CheckDir(dir string) {
 	for _, d := range r.docs {
-		if d.name == "" && within(d.key, dir) {
+		if d.name == "" && r.within(d.key, dir) {
 			d.Check()
 		}
 	}
@@ -330,7 +328,7 @@ func (r *Registry) CheckDir(dir string) {
 // only with Save As, never recreating the directory.
 func (r *Registry) MarkRemoved(dir string) {
 	for _, d := range r.docs {
-		if d.name == "" && within(d.key, dir) {
+		if d.name == "" && r.within(d.key, dir) {
 			d.removed.Set(true)
 		}
 	}
@@ -341,84 +339,73 @@ func (r *Registry) MarkRemoved(dir string) {
 // again, with the usual check for a conflict.
 func (r *Registry) MarkRestored(dir string) {
 	for _, d := range r.docs {
-		if d.name == "" && within(d.key, dir) {
+		if d.name == "" && r.within(d.key, dir) {
 			d.removed.Set(false)
 		}
 	}
 }
 
-// Move moves the file or directory at path with move, run on a goroutine,
-// which returns where it went. The documents of the files moved save and
-// read nothing meanwhile, so that no save writes the old path once the
-// file left it, and opens wait; then they follow it, keeping their text
-// and what they know of the file, as a rename leaves its bytes and
-// modification time as they were. One whose new path another document
-// holds stays where it was. A symlink moves alone: the documents are of
-// the file it points to.
-func (r *Registry) Move(path string, move func() (string, error), done func(error)) {
-	go func() {
-		from := ""
-		fi, err := os.Lstat(path)
-		if err == nil && fi.Mode()&fs.ModeSymlink == 0 {
-			from, err = Canonical(path)
+// CheckAll checks every document's file, as the connection to their
+// host is back.
+func (r *Registry) CheckAll() {
+	for _, d := range r.docs {
+		d.Check()
+	}
+}
+
+// Move renames the file or directory at from to to (host.Files.Move).
+// The documents save and read nothing meanwhile, so that no save writes
+// the old path once the file left it, and opens wait; then those of the
+// files moved follow them, keeping their text and what they know of the
+// file, as a rename leaves its bytes and modification time as they were.
+// One whose new path another document holds stays where it was. A
+// symlink moves alone: the documents are of the file it points to.
+func (r *Registry) Move(from, to string, done func(error)) {
+	r.moving++
+	var held []*Document
+	for _, d := range r.docs {
+		if d.name == "" {
+			held = append(held, d)
 		}
-		if err != nil {
-			r.post(func() { done(err) })
-			return
-		}
-		r.post(func() {
-			r.moving++
-			var held []*Document
-			if from != "" {
-				for _, d := range r.docs {
-					if d.name == "" && within(d.key, from) {
-						held = append(held, d)
+	}
+	var release []func()
+	start := func() {
+		go func() {
+			m, err := r.files.Move(context.Background(), from, to)
+			r.post(func() {
+				r.moving--
+				if err == nil && !m.Symlink {
+					r.moved(m.From, m.To)
+					if r.onMove != nil {
+						r.onMove(m.From, m.To)
 					}
 				}
-			}
-			var release []func()
-			start := func() {
-				go func() {
-					to, err := move()
-					if err == nil && from != "" {
-						to, err = Canonical(to)
-					}
-					r.post(func() {
-						r.moving--
-						if err == nil && from != "" {
-							r.moved(from, to)
-							if r.onMove != nil {
-								r.onMove(from, to)
-							}
-						}
-						for _, next := range release {
-							next()
-						}
-						// With another move still going, the opens wait again.
-						waiting := r.deferred
-						r.deferred = nil
-						for _, open := range waiting {
-							open()
-						}
-						done(err)
-					})
-				}()
-			}
-			if len(held) == 0 {
+				for _, next := range release {
+					next()
+				}
+				// With another move still going, the opens wait again.
+				waiting := r.deferred
+				r.deferred = nil
+				for _, open := range waiting {
+					open()
+				}
+				done(err)
+			})
+		}()
+	}
+	if len(held) == 0 {
+		start()
+		return
+	}
+	// Each document's turn comes after the saves and reads it runs.
+	for _, d := range held {
+		d.run(func(next func()) {
+			release = append(release, next)
+			if len(release) == len(held) {
 				start()
-				return
-			}
-			// Each document's turn comes after the saves and reads it runs.
-			for _, d := range held {
-				d.run(func(next func()) {
-					release = append(release, next)
-					if len(release) == len(held) {
-						start()
-					}
-				})
 			}
 		})
-	}()
+	}
 }
 
 // moved has the documents of the files at or under from, a canonical
@@ -426,12 +413,12 @@ func (r *Registry) Move(path string, move func() (string, error), done func(erro
 func (r *Registry) moved(from, to string) {
 	var moved []*Document
 	for _, d := range r.docs {
-		if d.name == "" && within(d.key, from) {
+		if d.name == "" && r.within(d.key, from) {
 			moved = append(moved, d)
 		}
 	}
 	for _, d := range moved {
-		key := to + strings.TrimPrefix(d.key, filepath.Clean(from))
+		key := to + strings.TrimPrefix(d.key, from)
 		if r.docs[key] != nil {
 			continue
 		}
@@ -446,15 +433,9 @@ func (r *Registry) moved(from, to string) {
 }
 
 // within reports whether path is dir or in it.
-func within(path, dir string) bool {
-	dir = filepath.Clean(dir)
-	if path == dir {
-		return true
-	}
-	if !strings.HasSuffix(dir, string(filepath.Separator)) {
-		dir += string(filepath.Separator)
-	}
-	return strings.HasPrefix(path, dir)
+func (r *Registry) within(path, dir string) bool {
+	_, ok := r.paths.Within(r.paths.Clean(dir), path)
+	return ok
 }
 
 // Buffer returns the document's text, which its editors share. Its
@@ -538,7 +519,7 @@ func (d *Document) Touch() {
 
 // updateDirty sets Dirty from the buffer and returns it.
 func (d *Document) updateDirty() bool {
-	dirty := d.unsynced || d.buf.Modified()
+	dirty := d.unsynced || d.buf.Modified() || d.unsure != nil
 	d.dirty.Set(dirty)
 	d.version.Set(d.buf.Version())
 	return dirty
@@ -601,8 +582,14 @@ func (d *Document) Check() {
 			return
 		}
 		path, before := d.key, stampOf(d.buf)
+		// The content is of no use when the file is as last read, but to
+		// a disk buffer not showing it yet.
+		var unless host.Hash
+		if d.base.exists && (d.disk == nil || d.diskHash == d.base.hash) {
+			unless = d.base.hash
+		}
 		go func() {
-			f := readDisk(path)
+			f := d.r.readDisk(path, unless)
 			d.r.post(func() {
 				d.applyDisk(f, before)
 				next()
@@ -619,9 +606,20 @@ func (d *Document) applyDisk(f diskFile, before stamp) {
 	}
 	d.showDisk(f)
 	d.deleted.Set(!f.base.exists)
+	// The file read tells what became of a save without an answer.
+	unsure := d.unsure
+	d.unsure = nil
+	d.updateDirty()
 	switch {
 	case !f.base.exists:
 		d.base.exists = false
+	case unsure != nil && unsure.hash == f.base.hash:
+		// It reached the file.
+		d.wrote(f.base, unsure.snap)
+		if d.r.onSave != nil {
+			unsure.event.Path, unsure.event.Mode = d.key, f.mode
+			d.r.onSave(unsure.event)
+		}
 	case f.base.hash == d.base.hash:
 		// As last read or written, or back as it was before it was
 		// deleted.
@@ -644,35 +642,38 @@ func (d *Document) applyDisk(f diskFile, before stamp) {
 
 // diskFile is a file as read from disk.
 type diskFile struct {
-	base   baseline
+	base baseline
+	mode fs.FileMode
+	// same says the file holds what the reader said it knew, and comes
+	// without format and text.
+	same   bool
 	format Format
 	text   string
 	err    error // an error but the file not existing
 }
 
-// readDisk reads and decodes the file at path.
-func readDisk(path string) diskFile {
-	info, err := os.Stat(path)
-	if errors.Is(err, fs.ErrNotExist) {
-		return diskFile{}
-	}
+// readDisk reads and decodes the file at path, a document's key, but
+// for its content when it hashes to unless.
+func (r *Registry) readDisk(path string, unless host.Hash) diskFile {
+	f, err := r.files.ReadFile(context.Background(), path, unless)
 	if err != nil {
 		return diskFile{err: err}
 	}
-	if !info.Mode().IsRegular() {
-		// A directory, or a FIFO, whose opening would wait for a writer.
-		return diskFile{err: &fs.PathError{Op: "read", Path: path, Err: errNotRegular}}
-	}
-	data, err := os.ReadFile(path)
-	if errors.Is(err, fs.ErrNotExist) {
+	if !f.Exists {
 		return diskFile{}
 	}
-	if err != nil {
-		return diskFile{err: err}
+	if f.Same {
+		return diskFile{same: true, mode: f.Mode, base: baseline{exists: true, mtime: f.ModTime, size: f.Size, hash: unless}}
 	}
-	format, text := Decode(path, data)
+	return decodeDisk(f)
+}
+
+// decodeDisk decodes a file read whole.
+func decodeDisk(f host.File) diskFile {
+	format, text := Decode(f.Path, f.Data)
 	return diskFile{
-		base:   baseline{exists: true, mtime: info.ModTime(), size: int64(len(data)), hash: sha256.Sum256(data)},
+		base:   baseline{exists: true, mtime: f.ModTime, size: int64(len(f.Data)), hash: host.HashOf(f.Data)},
+		mode:   f.Mode,
 		format: format,
 		text:   text,
 	}
@@ -694,9 +695,10 @@ func (d *Document) Revert(done func(error)) {
 	d.run(func(next func()) {
 		path := d.key
 		go func() {
-			f := readDisk(path)
+			f := d.r.readDisk(path, host.Hash{})
 			d.r.post(func() {
 				if f.err == nil && !d.closed {
+					d.unsure = nil
 					d.showDisk(f)
 					d.deleted.Set(!f.base.exists)
 					if f.base.exists {
@@ -723,7 +725,7 @@ func (d *Document) Revert(done func(error)) {
 // the file is read, and when the file is deleted or binary.
 func (d *Document) Disk() (buf *editor.Buffer, release func()) {
 	if d.disk == nil {
-		d.disk, d.diskHash = editor.NewBuffer(""), [sha256.Size]byte{}
+		d.disk, d.diskHash = editor.NewBuffer(""), host.Hash{}
 		d.Check()
 	}
 	d.diskRefs++
@@ -742,11 +744,11 @@ func (d *Document) Disk() (buf *editor.Buffer, release func()) {
 
 // showDisk brings the disk buffer, if one is shown, up to date with f.
 func (d *Document) showDisk(f diskFile) {
-	var hash [sha256.Size]byte // the empty buffer's, of a file deleted
+	var hash host.Hash // the empty buffer's, of a file deleted
 	if f.base.exists {
 		hash = f.base.hash
 	}
-	if d.disk == nil || hash == d.diskHash {
+	if d.disk == nil || hash == d.diskHash || f.same {
 		return
 	}
 	d.disk.Reset(f.text)

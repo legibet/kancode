@@ -1,4 +1,4 @@
-package document
+package local
 
 import (
 	"os"
