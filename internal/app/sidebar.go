@@ -219,6 +219,7 @@ func (w *Window) projectMenu(done func()) {
 	for _, a := range []struct{ id, label string }{
 		{"workbench.action.openRecent", "Open Recent…"},
 		{"workbench.action.files.openFileFolder", "Open Folder…"},
+		{"kancode.remote.connect", "Connect to Host…"},
 	} {
 		ui.Row().Style(menuItem).Role(ui.RoleButton).Focusable().Label(a.label).OnClick(func() {
 			done()
@@ -266,7 +267,7 @@ func (w *Window) projectLists(done func()) {
 					return false
 				}).
 				Children(func() {
-					ui.Icon(icFolder).Style(smallIconSize, muted, s.NoShrink(true))
+					ui.Icon(p.icon()).Style(smallIconSize, muted, s.NoShrink(true))
 					ui.Text(p.name).Style(ellipsis, s.NoShrink(true), s.MaxWidth(150))
 					ui.Text(p.dir).Style(small, muted, ellipsis, s.Grow(1))
 				})

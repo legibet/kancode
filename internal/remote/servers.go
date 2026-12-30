@@ -57,8 +57,12 @@ func (s Servers) Install() (string, error) {
 		return released.Build, nil
 	}
 	files, _ := filepath.Glob(filepath.Join(s.Dir, "kancode-server-*.tar.gz"))
-	if s.Dir == "" || len(files) == 0 {
-		return "", errors.New("a KanCode built from source installs the servers in $KANCODE_SERVER_DIR, which go run ./scripts/build-server builds")
+	// Said to whoever built it, in a window: what to run.
+	switch {
+	case s.Dir == "":
+		return "", errors.New("this KanCode is built from source and has no server to install on the host. Build one with “go run ./scripts/build-server <dir>”, then start KanCode with KANCODE_SERVER_DIR=<dir>")
+	case len(files) == 0:
+		return "", fmt.Errorf("%s ($KANCODE_SERVER_DIR) holds no server to install on the host. Build one with “go run ./scripts/build-server %[1]s”", s.Dir)
 	}
 	slices.Sort(files)
 	all := sha256.New()

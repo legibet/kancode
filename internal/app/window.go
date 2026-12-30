@@ -302,6 +302,7 @@ func (w *Window) emptyView() {
 			for _, a := range []struct{ id, label string }{
 				{"workbench.action.openRecent", "Open Recent…"},
 				{"workbench.action.files.openFileFolder", "Open Folder…"},
+				{"kancode.remote.connect", "Connect to Host…"},
 			} {
 				action(a.label, w.app.shortcutLabel(a.id), func() { w.runCommand(a.id) })
 			}

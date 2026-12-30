@@ -362,6 +362,15 @@ type recentProject struct {
 	dir, shown string
 }
 
+// icon tells a project on another machine from those on this computer,
+// which it is listed among.
+func (p recentProject) icon() *ui.SVG {
+	if id, _ := splitKey(p.key); id != "" {
+		return icServer
+	}
+	return icFolder
+}
+
 // recentProjects returns the projects remembered, the window's own first,
 // then the others, used latest first. The windows open are remembered as
 // they are now, as the state keeps them only as they close.
@@ -471,7 +480,7 @@ func (w *Window) openRecent() {
 			list := func() {
 				var items []quickItem
 				for _, p := range shown {
-					it := quickItem{key: p.key, label: p.name, desc: p.dir, icon: icFolder}
+					it := quickItem{key: p.key, label: p.name, desc: p.dir, icon: p.icon()}
 					if otherWindow(p.key) {
 						it.detail = "Other Window"
 					}
@@ -484,9 +493,13 @@ func (w *Window) openRecent() {
 					items = append(items, it)
 				}
 				items = rankItems(query, items)
-				done(append(items, quickItem{key: "openFolder", label: "Open Folder…", icon: icFolderOpen,
-					detail: w.app.shortcutLabel("workbench.action.files.openFileFolder"),
-					accept: func() { w.runCommand("workbench.action.files.openFileFolder") }}))
+				done(append(items,
+					quickItem{key: "openFolder", label: "Open Folder…", icon: icFolderOpen,
+						detail: w.app.shortcutLabel("workbench.action.files.openFileFolder"),
+						accept: func() { w.runCommand("workbench.action.files.openFileFolder") }},
+					quickItem{key: "connect", label: "Connect to Host…", icon: icServer,
+						detail: w.app.shortcutLabel("kancode.remote.connect"),
+						accept: func() { w.runCommand("kancode.remote.connect") }}))
 			}
 			if shown != nil {
 				list()
