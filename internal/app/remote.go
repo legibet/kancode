@@ -46,15 +46,27 @@ type connState struct {
 	err  error // why it is not connected
 }
 
+// reason is why the machine is not connected, in words for the user: ""
+// while it is, and for a connection just lost, which says nothing more.
+func (st connState) reason() string {
+	if errors.Is(st.err, host.ErrOffline) {
+		return ""
+	}
+	return errorText(st.err)
+}
+
 // link keeps a remote machine connected.
 type link struct {
 	m      *machine
 	target remote.Target
 	host   *remote.Host
-	stop   context.CancelFunc
-	gone   <-chan struct{} // closed as the app is done with the machine
-	ended  chan struct{}   // closed once it has let go of the machine
-	retry  chan struct{}   // the user asks to try now
+	// known says the machine was connected before this link: a project of
+	// it is remembered.
+	known bool
+	stop  context.CancelFunc
+	gone  <-chan struct{} // closed as the app is done with the machine
+	ended chan struct{}   // closed once it has let go of the machine
+	retry chan struct{}   // the user asks to try now
 
 	mu      sync.Mutex
 	state   connState
@@ -79,10 +91,13 @@ var (
 var retryDelays = []time.Duration{0, time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}
 
 // run connects the machine and keeps it so until ctx ends. A connection
-// lost is made again unasked, for as long as that takes; a failure waits
-// for the user before the machine was ever connected, and once ssh asks
-// something: connecting again as the user asks then puts ssh's questions
-// to them, and what they answer failing is theirs to see.
+// lost is made again unasked, for as long as that takes, and so is the
+// first one to a machine connected before, as the windows of its projects
+// are restored before the network is back. A failure waits for the user
+// before the machine was ever connected, where the name typed may be
+// wrong, and once ssh asks something: connecting again as the user asks
+// then puts ssh's questions to them, and what they answer failing is
+// theirs to see.
 //
 // It starts once the link before it to the same machine has ended (nil
 // for none), and ends by telling the server that the app is done with
@@ -117,15 +132,20 @@ func (l *link) run(ctx context.Context, before <-chan struct{}) {
 		defer askpass.Close()
 		dialer.Askpass = askpass.Env
 	}
-	was := false  // connected once
-	asked := true // the user asked for the attempt
+	was := l.known   // connected once
+	asked := true    // the user asked for the attempt
+	var failed error // why the attempt before failed
 	for attempt := 0; ; attempt++ {
-		phase := connConnecting
+		st := connState{phase: connConnecting, step: "Connecting…"}
 		if !asked {
-			phase = connReconnecting
+			// An attempt of the link's own still says why it makes it.
+			st.phase, st.err = connReconnecting, failed
 		}
-		l.set(connState{phase: phase, step: "Connecting…"})
-		dialer.Progress = func(step string, done float64) { l.set(connState{phase: phase, step: step, done: done}) }
+		l.set(st)
+		dialer.Progress = func(step string, done float64) {
+			st.step, st.done = step, done
+			l.set(st)
+		}
 		l.mu.Lock()
 		l.unasked, l.declined, l.answered = !asked, false, false
 		l.mu.Unlock()
@@ -175,7 +195,7 @@ func (l *link) run(ctx context.Context, before <-chan struct{}) {
 			asked, attempt = true, 0
 			continue
 		}
-		asked = false
+		asked, failed = false, err
 		l.set(connState{phase: connReconnecting, err: err})
 		select {
 		case <-time.After(retryDelays[min(attempt, len(retryDelays)-1)]):
@@ -360,7 +380,12 @@ func (a *App) remoteMachine(t remote.Target) *machine {
 	m := newMachine(a, h, filepath.Join(dir, "Backups"), filepath.Join(dir, "History"))
 	m.id = id
 	ctx, stop := context.WithCancel(context.Background())
-	m.link = &link{m: m, target: t, host: h, stop: stop, gone: ctx.Done(), ended: make(chan struct{}), retry: make(chan struct{}, 1),
+	known := false
+	for key := range a.state.Projects {
+		of, _ := splitKey(key)
+		known = known || of == id
+	}
+	m.link = &link{m: m, target: t, host: h, known: known, stop: stop, gone: ctx.Done(), ended: make(chan struct{}), retry: make(chan struct{}, 1),
 		state: connState{phase: connConnecting}, changed: make(chan struct{})}
 	m.conn.Set(m.link.state)
 	a.remotes[id] = m

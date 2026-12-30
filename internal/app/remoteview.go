@@ -527,6 +527,11 @@ func (w *Window) connectionView() {
 				ui.ProgressBar(func() float64 { return m.conn.Get().done }).Style(s.Width(s.Fill), s.Height(3))
 			})
 		})
+		// Why the attempts it makes by itself have failed so far.
+		reason := func() string { return m.conn.Get().reason() }
+		ui.Show(func() bool { return reason() != "" }, func() {
+			ui.Text(reason).Style(small, muted, s.MaxWidth(420), s.TextAlign(s.Center), s.Margin(8, 24, 0, 24)).Selectable()
+		})
 	})
 }
 
@@ -574,9 +579,9 @@ func (w *Window) remoteItem() {
 			case connConnecting:
 				return "Connecting to " + m.id + "…"
 			}
-			why := ""
-			if st.err != nil && !errors.Is(st.err, host.ErrOffline) {
-				why = errorText(st.err) + "\n"
+			why := st.reason()
+			if why != "" {
+				why += "\n"
 			}
 			return why + "Your changes are kept here until " + m.title() + " is back. Click to connect now."
 		}).
