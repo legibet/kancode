@@ -1,6 +1,6 @@
 # Platform and MyGo Constraints
 
-Empirical constraints verified against `github.com/egoist/mygo v1.0.0-beta.18`, Git, and desktop runtimes. Consult this before simplifying workarounds in `internal/app`, `internal/preview`, or `internal/git`.
+Empirical constraints verified against `github.com/egoist/mygo v1.0.0-beta.19`, Git, and desktop runtimes. Consult this before simplifying workarounds in `internal/app`, `internal/preview`, or `internal/git`.
 
 ## MyGo Editor and Diff
 
