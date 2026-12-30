@@ -390,7 +390,7 @@ func (a *App) recentProjects(w *Window) []recentProject {
 			if err != nil {
 				continue
 			}
-			m, paths, at = a.remotes[id], host.POSIX, " — "+t.Host
+			m, paths, at = a.remotes[id], host.POSIX, " — "+t.String()
 		}
 		if paths.Base(root) == ".git" { // a repository's common directory
 			root = paths.Dir(root)

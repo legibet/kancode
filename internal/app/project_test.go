@@ -119,7 +119,7 @@ func TestRecentProjects(t *testing.T) {
 		{key: filepath.Join(src, "kancode", ".git"), path: filepath.Join(src, "kancode-review"), name: "kancode", dir: src, shown: filepath.Join(src, "kancode-review")},
 		{key: filepath.Join(src, "notes"), path: filepath.Join(src, "notes"), name: "notes", dir: src, shown: filepath.Join(src, "notes")},
 		{key: filepath.Join(home, "work", "mygo", ".git"), path: filepath.Join(home, "work", "mygo"), name: "mygo", dir: workDir, shown: filepath.Join(workDir, "mygo")},
-		{key: "ssh://me@box:2222/home/me/api/.git", path: "/home/me/api-review", name: "api", dir: "~ — box", shown: "~/api-review — box"},
+		{key: "ssh://me@box:2222/home/me/api/.git", path: "/home/me/api-review", name: "api", dir: "~ — me@box:2222", shown: "~/api-review — me@box:2222"},
 		{key: "ssh://build/srv/www", path: "/srv/www", name: "www", dir: "/srv — build", shown: "/srv/www — build"},
 	}
 	if !slices.Equal(got, want) {

@@ -1236,12 +1236,10 @@ func (w *Window) openConflict(doc *document.Document) {
 // the diff once done.
 func (sess *Session) conflictActions(t *Tab) {
 	d := t.diff
+	name := sess.machine.paths.Base(d.spec.path)
 	done := func(err error) {
-		if errors.Is(err, document.ErrEdited) {
-			return // the comparison stays, with the text as it is now
-		}
 		if err != nil {
-			sess.win.saveError(sess.machine.paths.Base(d.spec.path), err)
+			sess.win.saveError(name, err)
 			return
 		}
 		sess.win.app.wrote(d.doc)
@@ -1253,7 +1251,18 @@ func (sess *Session) conflictActions(t *Tab) {
 	}
 	ui.Show(d.loaded.Get, func() {
 		ui.Button("Use Disk Version").Style(s.Height(22), s.FontSize(11.5)).
-			OnClick(func() { d.doc.Revert(done) })
+			OnClick(func() {
+				d.doc.Revert(func(err error) {
+					switch {
+					case errors.Is(err, document.ErrEdited):
+						// The comparison stays, with the text as it is now.
+					case err != nil:
+						sess.win.showError("Can't revert “"+name+"”", err)
+					default:
+						done(nil)
+					}
+				})
+			})
 		ui.PrimaryButton("Overwrite").Style(s.Height(22), s.FontSize(11.5)).
 			OnClick(func() { d.doc.Overwrite(done) })
 	})

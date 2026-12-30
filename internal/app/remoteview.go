@@ -506,11 +506,13 @@ func (w *Window) connectionView() {
 		return connConnecting
 	})
 	ui.DynamicOn(phase.Get, func(p connPhase) {
+		// The machine by itself: its name may be longer than a row.
+		ui.Text(m.title()).Style(label, strong, s.MaxWidth(420), ellipsis)
 		if p == connOnline {
-			action("Open Folder on "+m.title()+"…", w.app.shortcutLabel("workbench.action.files.openFileFolder"), w.openRemoteFolder)
+			ui.Box().Style(s.Height(8))
+			action("Open Folder…", w.app.shortcutLabel("workbench.action.files.openFileFolder"), w.openRemoteFolder)
 			return
 		}
-		ui.Text(m.title()).Style(label, strong, s.MaxWidth(420), ellipsis)
 		if p == connFailed {
 			ui.Text(func() string { return errorText(m.conn.Get().err) }).
 				Style(small, muted, s.MaxWidth(420), s.TextAlign(s.Center), s.Margin(4, 24, 12, 24)).Selectable()
