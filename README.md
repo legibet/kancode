@@ -37,12 +37,6 @@ Builds are unsigned. On macOS, if you installed from the `.dmg`, clear the quara
 xattr -dr com.apple.quarantine /Applications/KanCode.app
 ```
 
-## Remote SSH
-
-Run **Remote-SSH: Connect to Host…** from the command palette to open a folder on another machine. KanCode connects with your system `ssh` (OpenSSH 8.4 or later) and your `~/.ssh/config`, installs a small server under `~/.kancode` on that machine, and works on its files, Git repositories, and terminals from there. Unsaved changes stay on your computer, and terminals keep running while the connection is away.
-
-The other machine can be Linux with glibc 2.27 or later (x86-64 or ARM64) or macOS on Apple silicon.
-
 ## Development
 
 Building and testing require Go 1.27+ and Git 2.36+. KanCode runs on macOS 26+, Windows, and Linux (GTK 4.14+ and WebKitGTK 6.0).
@@ -53,7 +47,7 @@ go tool mygo build          # build app bundle or executable
 CGO_ENABLED=0 go test ./... # run tests
 ```
 
-Remote SSH from a source build needs the server archives: build them with `go run ./scripts/build-server <dir>` and run KanCode with `KANCODE_SERVER_DIR=<dir>`.
+To use Remote SSH from source, build the server archives with `go run ./scripts/build-server <dir>` and set `KANCODE_SERVER_DIR=<dir>`.
 
 ## License
 
