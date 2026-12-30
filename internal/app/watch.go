@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log"
 	"slices"
 
@@ -23,23 +24,32 @@ func (sess *Session) activate() {
 	sess.stopWatch = cancel
 	sess.watchStale.Set(false)
 	wt, post := sess.wt, sess.win.native.Update
+	m := sess.machine
 	go func() {
-		err := wt.Watch(ctx, func(c host.Change) {
-			post(func() {
-				if ctx.Err() == nil {
-					sess.changed(c)
-				}
+		// A watch the connection to its machine ended starts again once
+		// the machine is back, and with it the session reads all it
+		// shows again (host.Change.Started).
+		for m.online(ctx) == nil {
+			err := wt.Watch(ctx, func(c host.Change) {
+				post(func() {
+					if ctx.Err() == nil {
+						sess.changed(c)
+					}
+				})
 			})
-		})
-		if ctx.Err() == nil {
-			// The watch ended by itself, as the connection to its machine
-			// did.
-			log.Printf("watch %s: %v", sess.root, err)
-			post(func() {
-				if ctx.Err() == nil {
-					sess.changed(host.Change{Stale: true})
-				}
-			})
+			if ctx.Err() != nil {
+				return
+			}
+			if !errors.Is(err, host.ErrOffline) {
+				// The watch ended by itself.
+				log.Printf("watch %s: %v", sess.root, err)
+				post(func() {
+					if ctx.Err() == nil {
+						sess.changed(host.Change{Stale: true})
+					}
+				})
+				return
+			}
 		}
 	}()
 }
@@ -162,7 +172,7 @@ func (sess *Session) adopt(repo *host.Repo) {
 	if slices.ContainsFunc(w.machine.windows(), func(x *Window) bool { return x.commonDir == repo.CommonDir }) {
 		return
 	}
-	w.app.state.moveProject(w.root, repo.CommonDir)
+	w.app.state.moveProject(w.machine.key(w.root), w.machine.key(repo.CommonDir))
 	w.commonDir = repo.CommonDir
 	sess.repo = repo
 	sess.hasRepo.Set(true)

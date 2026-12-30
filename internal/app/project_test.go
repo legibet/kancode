@@ -87,7 +87,9 @@ func TestShowLeftUnclaimed(t *testing.T) {
 
 // Open Recent lists the window's own project first, then the others,
 // used latest first, each named after its main worktree and placed by
-// the folder holding it.
+// the folder holding it, with its host for one on another machine. Those
+// whose folders are gone are left out, but on another machine, which
+// isn't asked.
 func TestRecentProjects(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -100,8 +102,12 @@ func TestRecentProjects(t *testing.T) {
 		filepath.Join(src, "kancode", ".git"):       {Shown: filepath.Join(src, "kancode-review"), Used: now.Add(-3 * time.Hour)},
 		filepath.Join(src, "notes"):                 {Shown: filepath.Join(src, "notes"), Used: now.Add(-time.Hour)},
 		filepath.Join(home, "work", "mygo", ".git"): {Shown: filepath.Join(home, "work", "mygo"), Used: now.Add(-2 * time.Hour)},
+		"ssh://me@box:2222/home/me/api/.git":        {Shown: "/home/me/api-review", Used: now.Add(-4 * time.Hour)},
+		"ssh://build/srv/www":                       {Shown: "/srv/www", Used: now.Add(-5 * time.Hour)},
 	}}}
 	a.local = &machine{Host: local.New(), app: a, local: true, home: ui.NewSignal(home)}
+	// Connected, box tells its home directory; build isn't.
+	a.remotes = map[string]*machine{"me@box:2222": {app: a, paths: host.POSIX, home: ui.NewSignal("/home/me")}}
 	w := &Window{app: a, machine: a.local, root: filepath.Join(src, "kancode"), commonDir: filepath.Join(src, "kancode", ".git")}
 
 	got := a.recentProjects(w)
@@ -110,12 +116,21 @@ func TestRecentProjects(t *testing.T) {
 		workDir = filepath.Join(home, "work")
 	}
 	want := []recentProject{
-		{key: filepath.Join(src, "kancode", ".git"), path: filepath.Join(src, "kancode-review"), name: "kancode", dir: src},
-		{key: filepath.Join(src, "notes"), path: filepath.Join(src, "notes"), name: "notes", dir: src},
-		{key: filepath.Join(home, "work", "mygo", ".git"), path: filepath.Join(home, "work", "mygo"), name: "mygo", dir: workDir},
+		{key: filepath.Join(src, "kancode", ".git"), path: filepath.Join(src, "kancode-review"), name: "kancode", dir: src, shown: filepath.Join(src, "kancode-review")},
+		{key: filepath.Join(src, "notes"), path: filepath.Join(src, "notes"), name: "notes", dir: src, shown: filepath.Join(src, "notes")},
+		{key: filepath.Join(home, "work", "mygo", ".git"), path: filepath.Join(home, "work", "mygo"), name: "mygo", dir: workDir, shown: filepath.Join(workDir, "mygo")},
+		{key: "ssh://me@box:2222/home/me/api/.git", path: "/home/me/api-review", name: "api", dir: "~ — box", shown: "~/api-review — box"},
+		{key: "ssh://build/srv/www", path: "/srv/www", name: "www", dir: "/srv — build", shown: "/srv/www — build"},
 	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("recentProjects =\n%+v\nwant\n%+v", got, want)
+	}
+
+	if err := os.MkdirAll(want[1].path, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := a.projectsThere(t.Context(), []recentProject{want[0], want[1], want[3], want[4]}), []recentProject{want[1], want[3], want[4]}; !slices.Equal(got, want) {
+		t.Fatalf("projectsThere =\n%+v\nwant\n%+v", got, want)
 	}
 }
 

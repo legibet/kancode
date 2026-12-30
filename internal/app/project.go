@@ -2,10 +2,13 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"maps"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -13,6 +16,7 @@ import (
 	"github.com/legibet/kancode/internal/git"
 	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/keymap"
+	"github.com/legibet/kancode/internal/remote"
 )
 
 // refreshWorktrees reads the repository's worktrees, marks the sessions
@@ -131,16 +135,18 @@ func (w *Window) show(sess *Session) {
 	w.native.SetTitle(w.title())
 }
 
-// title names the window after its project, and the worktree shown when
-// it is a linked one.
+// title names the window after its project, with the worktree shown when
+// it is a linked one, and the host of a remote machine.
 func (w *Window) title() string {
-	if w.root == "" {
-		return "KanCode"
+	name := "KanCode"
+	if w.root != "" {
+		name = w.machine.paths.Base(w.mainRoot())
+		if sess := w.session.Peek(); sess.root != w.mainRoot() {
+			name += " — " + sess.name
+		}
 	}
-	sess := w.session.Peek()
-	name := w.machine.paths.Base(w.mainRoot())
-	if sess.root != w.mainRoot() {
-		return name + " — " + sess.name
+	if !w.machine.local {
+		name += " — " + w.machine.title()
 	}
 	return name
 }
@@ -176,19 +182,19 @@ func (w *Window) load(m *machine, dir string, repo *host.Repo) {
 	w.switchGen++
 	w.worktreesGen++
 	w.quick.close(false)
-	old := w.sessions
+	old, left := w.sessions, w.machine
 	if w.root != "" {
 		// Used until now: the project left comes first among the others.
 		w.used = time.Now()
 		w.app.remember(w)
 	}
 	w.machine = m
-	w.root, w.commonDir = dir, ""
+	w.root, w.commonDir, w.waiting = dir, "", ""
 	if repo != nil {
 		w.root, w.commonDir = repo.Root, repo.CommonDir
 		// Remembered as a plain directory, when a repository was made in
 		// it while it wasn't open.
-		w.app.state.moveProject(repo.Root, repo.CommonDir)
+		w.app.state.moveProject(m.key(repo.Root), m.key(repo.CommonDir))
 	}
 	w.sessions, w.saved = map[string]*Session{}, nil
 	w.bare = false
@@ -207,32 +213,55 @@ func (w *Window) load(m *machine, dir string, repo *host.Repo) {
 	}
 	w.used = time.Now()
 	w.refreshWorktrees()
+	if left != m {
+		w.app.left(left)
+	}
 }
 
-// switchProject shows the project at path in w in place of its own, as
+// switchProject shows the project p in w in place of its own, as
 // choosing it in Open Recent does, or in a new window with newWindow
 // (docs/workspace.md). A window showing it already comes forward instead.
-// Of the switches asked for, only the latest goes on.
-func (w *Window) switchProject(path string, newWindow bool) {
-	a := w.app
+// A window with a project keeps to its machine: one of another opens in a
+// new window. Of the switches asked for, only the latest goes on.
+func (w *Window) switchProject(p recentProject, newWindow bool) {
+	a, m := w.app, w.machine
 	w.switchGen++
-	if newWindow {
-		a.open(path)
+	id, project := splitKey(p.key)
+	switch {
+	case id != "" && (newWindow || id != m.id):
+		// Its machine may take a while to reach, which its window shows.
+		if x := a.windowOfProject(p.key); x != nil {
+			x.native.Focus()
+		} else if t, err := remote.ParseTarget(id); err != nil {
+			w.showError("Can't connect to “"+id+"”", err)
+		} else {
+			w.openRemote(t, opening{project: project, path: p.path})
+		}
 		return
+	case newWindow || id != m.id && !w.empty():
+		a.open(p.path)
+		return
+	case id == "":
+		m = a.local
 	}
 	gen := w.switchGen
 	current := func() bool { return gen == w.switchGen && !w.closed }
 	// Not counted among the paths on their way to a window (locateThen):
 	// it goes to this one, and with it.
-	m := a.local
 	go func() {
-		pl, err := m.locate(context.Background(), path)
+		pl, err := m.locate(context.Background(), p.path)
+		if errors.Is(err, fs.ErrNotExist) {
+			// The worktree shown last is gone: another of the project's.
+			if dir, derr := m.ProjectDir(context.Background(), project, p.path); derr == nil {
+				pl, err = m.locate(context.Background(), dir)
+			}
+		}
 		w.native.Update(func() {
 			if !current() {
 				return
 			}
 			if err != nil {
-				w.showError("Can't open "+m.paths.Base(path), err)
+				w.showError("Can't open "+m.paths.Base(p.path), err)
 				return
 			}
 			// A project another window shows comes forward as it is, in
@@ -328,7 +357,9 @@ type recentProject struct {
 	key  string // projectKey
 	path string
 	name string
-	dir  string // the folder holding it, abbreviated
+	// dir is the folder holding it and shown its path, abbreviated, with
+	// the host of one on another machine.
+	dir, shown string
 }
 
 // recentProjects returns the projects remembered, the window's own first,
@@ -350,22 +381,55 @@ func (a *App) recentProjects(w *Window) []recentProject {
 	})
 	list := make([]recentProject, 0, len(keys))
 	for _, key := range keys {
-		m := a.local
-		root := m.projectRoot(key)
-		list = append(list, recentProject{key: key, path: a.state.Projects[key].Shown,
-			name: m.paths.Base(root), dir: m.abbreviateHome(m.paths.Dir(root))})
+		p := recentProject{key: key, path: a.state.Projects[key].Shown}
+		id, root := splitKey(key)
+		m, paths, at := a.local, a.local.paths, ""
+		if id != "" {
+			// Its machine, unless connected, tells nothing of it here.
+			t, err := remote.ParseTarget(id)
+			if err != nil {
+				continue
+			}
+			m, paths, at = a.remotes[id], host.POSIX, " — "+t.Host
+		}
+		if paths.Base(root) == ".git" { // a repository's common directory
+			root = paths.Dir(root)
+		}
+		p.name, p.dir, p.shown = paths.Base(root), paths.Dir(root), p.path
+		if m != nil {
+			p.dir, p.shown = m.abbreviateHome(p.dir), m.abbreviateHome(p.shown)
+		}
+		p.dir, p.shown = p.dir+at, p.shown+at
+		list = append(list, p)
 	}
 	return list
 }
 
-// projectRoot returns the directory of the project of key: the main
-// worktree's of a repository, whose common directory is its .git, or the
-// plain directory, or the bare repository's directory.
-func (m *machine) projectRoot(key string) string {
-	if m.paths.Base(key) == ".git" {
-		return m.paths.Dir(key)
+// projectsThere returns the projects of list whose folders are there, at
+// the worktree each opens in. Each is looked for at once, as it may wait
+// for its disk: not on the main thread. Those on other machines are all
+// there: no machine is connected to only to list them.
+func (a *App) projectsThere(ctx context.Context, list []recentProject) []recentProject {
+	there := slices.Clone(list)
+	var wg sync.WaitGroup
+	for i := range there {
+		p := &there[i]
+		if id, _ := splitKey(p.key); id == "" {
+			wg.Go(func() { p.path, _ = a.local.ProjectDir(ctx, p.key, p.path) })
+		}
 	}
-	return key
+	wg.Wait()
+	return slices.DeleteFunc(there, func(p recentProject) bool { return p.path == "" })
+}
+
+// windowOfProject returns the window showing the project of key, or nil.
+func (a *App) windowOfProject(key string) *Window {
+	for _, w := range a.windows {
+		if w.projectKey() == key {
+			return w
+		}
+	}
+	return nil
 }
 
 // openRecent lists the projects used lately to switch to, as VS Code's
@@ -379,7 +443,8 @@ func (w *Window) openRecent() {
 	// Choosing a project another window shows only brings that window
 	// forward.
 	otherWindow := func(key string) bool {
-		return slices.ContainsFunc(w.app.windows, func(x *Window) bool { return x != w && x.projectKey() == key })
+		x := w.app.windowOfProject(key)
+		return x != nil && x != w
 	}
 	// An empty window has nothing to keep: choosing a project opens it
 	// there.
@@ -413,9 +478,8 @@ func (w *Window) openRecent() {
 					if p.key == w.projectKey() {
 						it.icon = icCheck
 					} else {
-						path := p.path
-						it.accept = func() { w.switchProject(path, false) }
-						it.acceptAlt = func() { w.switchProject(path, true) }
+						it.accept = func() { w.switchProject(p, false) }
+						it.acceptAlt = func() { w.switchProject(p, true) }
 					}
 					items = append(items, it)
 				}
@@ -428,16 +492,8 @@ func (w *Window) openRecent() {
 				list()
 				return
 			}
-			// Reading folders may wait on a disk asleep or a network.
-			m := w.app.local
 			go func() {
-				there := []recentProject{}
-				for _, p := range all {
-					if dir, err := m.ProjectDir(context.Background(), p.key, p.path); err == nil {
-						p.path = dir
-						there = append(there, p)
-					}
-				}
+				there := w.app.projectsThere(context.Background(), all)
 				w.native.Update(func() {
 					if shown == nil {
 						shown = there

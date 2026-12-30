@@ -1,6 +1,7 @@
 package app
 
 import (
+	"math"
 	"strings"
 
 	s "github.com/egoist/mygo/style"
@@ -22,6 +23,10 @@ type quickItem struct {
 	// acceptAlt, if set, is what ⌘Return or a ⌘-click does instead, as
 	// opening a project in a new window.
 	acceptAlt func()
+	// complete, if set, is what Tab puts in the input in place of its
+	// text, as the path of a folder. Of a row with nothing else to accept,
+	// Enter and a click do too, and the input stays open.
+	complete string
 }
 
 type span struct{ start, end int }
@@ -46,6 +51,14 @@ type quickMode struct {
 	// start, if set, returns the row chosen as the rows for query come,
 	// rather than the first.
 	start func(query string, items []quickItem) int
+
+	// text is what the input holds as the mode is picked, selected from
+	// the character selectFrom on when that is set.
+	text       string
+	selectFrom int
+	// secret says a password is typed: the field hides it, and it is
+	// forgotten as the input closes. The query is then all of the text.
+	secret bool
 }
 
 // quickInput is the window's one quick input, serving every mode.
@@ -60,9 +73,10 @@ type quickInput struct {
 	query int // generation of the latest query, to drop stale results
 	shown int // generation of the query whose rows items holds
 	mode  *quickMode
-	fixed *quickMode // a mode picked for one use, whatever the text
-	back  func()     // gives the keyboard back to where it was
-	field ui.Element // the text field, while open
+	fixed *ui.Signal[*quickMode] // a mode picked for one use, whatever the text
+	back  func()                 // gives the keyboard back to where it was
+	field ui.Element             // the text field, while open
+	input *ui.TextInputElement   // field, as what edits its text
 	// acceptLater is set as Enter comes before the latest query's rows:
 	// the chosen row is accepted once they are in, as altLater says.
 	acceptLater bool
@@ -76,6 +90,7 @@ func newQuickInput(w *Window) *quickInput {
 		text:  ui.NewSignal(""),
 		items: ui.NewSignalFunc([]quickItem(nil), nil),
 		sel:   ui.NewSignal(0),
+		fixed: ui.NewSignal[*quickMode](nil),
 	}
 }
 
@@ -84,9 +99,21 @@ func (q *quickInput) show(text string) {
 	if !q.open.Peek() {
 		q.back = q.w.focusBack()
 	}
-	q.fixed = nil
-	q.text.Set(text)
+	q.fixed.Set(nil)
 	q.open.Set(true)
+	q.setText(text)
+}
+
+// setText puts text in the field, with the caret after it, and lists its
+// rows.
+func (q *quickInput) setText(text string) {
+	if q.field.Valid() && q.text.Peek() != text {
+		// As an edit: a text set leaves the caret where it was. The rows
+		// follow, as for what the user types (OnChange).
+		q.input.ReplaceText(0, math.MaxInt, text)
+		return
+	}
+	q.text.Set(text)
 	q.update(text)
 }
 
@@ -95,14 +122,22 @@ func (q *quickInput) show(text string) {
 func (q *quickInput) pick(m *quickMode) {
 	q.close(false)
 	q.back = q.w.focusBack()
-	q.fixed = m
-	q.text.Set("")
+	q.fixed.Set(m)
 	q.open.Set(true)
-	q.update("")
+	q.setText(m.text)
 	// Picked as a row of another mode is accepted, the input closes and
 	// opens again in the same moment: its field stays, without the keys.
 	if q.field.Valid() {
 		q.field.Focus()
+		q.selectText()
+	}
+}
+
+// selectText selects the part of the text a mode picked offers to type
+// over.
+func (q *quickInput) selectText() {
+	if m := q.fixed.Peek(); m != nil && m.selectFrom > 0 {
+		q.input.SetTextSelection(m.selectFrom, math.MaxInt)
 	}
 }
 
@@ -113,20 +148,23 @@ func (q *quickInput) close(accepted bool) {
 	if q.mode != nil && q.mode.leave != nil {
 		q.mode.leave(accepted)
 	}
+	if q.mode != nil && q.mode.secret {
+		q.text.Set("")
+	}
 	q.open.Set(false)
 	q.query++
 	q.acceptLater = false
 	q.items.Set(nil)
 	q.mode = nil
-	q.fixed = nil
+	q.fixed.Set(nil)
 	// What the input accepts may move the keyboard on, as to a file it
 	// opens.
 	q.back()
 }
 
 func (q *quickInput) modeOf(text string) (*quickMode, string) {
-	if q.fixed != nil {
-		return q.fixed, text
+	if m := q.fixed.Peek(); m != nil {
+		return m, text
 	}
 	var fallback *quickMode
 	for _, m := range q.modes {
@@ -151,19 +189,22 @@ func (q *quickInput) update(text string) {
 		q.mode.leave(false)
 	}
 	q.mode = m
+	if !m.secret {
+		query = strings.TrimSpace(query)
+	}
 	q.query++
 	// Enter waiting on the rows was for the query it was pressed on: the
 	// one typed since isn't what the user chose.
 	q.acceptLater = false
 	gen := q.query
-	m.items(strings.TrimSpace(query), func(items []quickItem) {
+	m.items(query, func(items []quickItem) {
 		if gen != q.query {
 			return
 		}
 		q.items.Set(items)
 		sel := 0
 		if m.start != nil {
-			sel = min(max(m.start(strings.TrimSpace(query), items), 0), max(len(items)-1, 0))
+			sel = min(max(m.start(query, items), 0), max(len(items)-1, 0))
 		}
 		q.sel.Set(sel)
 		q.shown = gen
@@ -210,9 +251,13 @@ func (q *quickInput) acceptRow(i int, alt bool) {
 	if i < 0 || i >= len(items) {
 		return
 	}
+	it := items[i]
+	if it.accept == nil && it.complete != "" {
+		q.complete(it)
+		return
+	}
 	// A row with nothing to do, as a hint, closes the input as Escape
 	// does, which puts back what the mode previewed and forgets it.
-	it := items[i]
 	accept := it.accept
 	if alt && it.acceptAlt != nil {
 		accept = it.acceptAlt
@@ -220,6 +265,15 @@ func (q *quickInput) acceptRow(i int, alt bool) {
 	q.close(accept != nil)
 	if accept != nil {
 		accept()
+	}
+}
+
+// complete puts what the row it completes in the field, which keeps the
+// keyboard a click on the row took.
+func (q *quickInput) complete(it quickItem) {
+	q.setText(it.complete)
+	if q.field.Valid() {
+		q.field.Focus()
 	}
 }
 
@@ -240,6 +294,11 @@ var (
 // view makes the quick input's overlay, shown while it is open.
 func (q *quickInput) view() {
 	c := ui.Current()
+	mode := func() *quickMode {
+		q.fixed.Get()
+		m, _ := q.modeOf(q.text.Get())
+		return m
+	}
 	ui.Show(q.open, func() {
 		ui.Overlay(func() {
 			ui.Column().Style(quickPanel, s.Dynamic(func() s.Attr {
@@ -252,17 +311,17 @@ func (q *quickInput) view() {
 				Children(func() {
 					ui.Row().Style(quickInputRow).Children(func() {
 						ui.Dynamic(func() {
-							m, _ := q.modeOf(q.text.Get())
-							if m != nil && m.icon != nil {
+							if m := mode(); m != nil && m.icon != nil {
 								ui.Icon(m.icon).Style(iconSize, muted)
 							}
 						})
 						in := ui.TextInputBase(q.text).Placeholder(func() string {
-							if m, _ := q.modeOf(q.text.Get()); m != nil {
+							if m := mode(); m != nil {
 								return m.placeholder
 							}
 							return ""
-						})
+						}).Password(func() bool { m := mode(); return m != nil && m.secret })
+						q.input = in
 						in.Style(quickField).Label("Quick Input").Ref(&q.field)
 						// Assistive technology sees a combo box whose rows are a
 						// list box below it, as ARIA's combobox pattern and
@@ -286,6 +345,12 @@ func (q *quickInput) view() {
 								q.move(10)
 							case ui.KeyPageUp:
 								q.move(-10)
+							case ui.KeyTab:
+								items, i := q.items.Peek(), q.sel.Peek()
+								if ev.Mods != 0 || q.shown != q.query || i >= len(items) || items[i].complete == "" {
+									return q.w.onKey(ev)
+								}
+								q.complete(items[i])
 							default:
 								// The input is a layer outside the window's root, whose
 								// dispatcher never sees its keys: it gets them here,
@@ -296,6 +361,7 @@ func (q *quickInput) view() {
 							return true
 						})
 						in.Focus()
+						q.selectText()
 					})
 					q.list()
 				})

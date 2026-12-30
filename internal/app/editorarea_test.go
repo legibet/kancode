@@ -37,6 +37,7 @@ func testSession(t *testing.T) *Session {
 		restored: true,
 		home:     ui.NewSignal(""),
 		git:      ui.NewSignalFunc(gitCheck{}, nil),
+		conn:     ui.NewSignalFunc(connState{}, nil),
 	}
 	w := &Window{
 		app: a, machine: a.local, sessions: map[string]*Session{},

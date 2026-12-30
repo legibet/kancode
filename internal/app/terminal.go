@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/plugins/terminal"
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/legibet/kancode/internal/remote"
 )
 
 // shell is one terminal of a session, in its panel or in an editor tab.
@@ -18,6 +19,9 @@ import (
 type shell struct {
 	id   int
 	term *terminal.Terminal
+	// far is the terminal the project's machine keeps, which term shows,
+	// when that is another machine; nil on this computer.
+	far *remote.Terminal
 	// n numbers it among the session's terminals, and names it while its
 	// program sets no title.
 	n     int
@@ -64,7 +68,7 @@ func (sess *Session) startShell() *shell {
 	name := fmt.Sprintf("Terminal %d", n)
 	sh := &shell{id: sess.id(), n: n, title: ui.NewSignal(name)}
 	win := sess.win.native
-	term, err := terminal.New(terminal.Options{
+	opts := terminal.Options{
 		Dir:              sess.root,
 		ShellIntegration: true,
 		Cursor:           terminal.CursorBar,
@@ -81,14 +85,38 @@ func (sess *Session) startShell() *shell {
 		OpenLink: func(link string) bool { return sess.openShellLink(sh, link) },
 		OnKey:    func(mods ui.Modifiers, key ui.Key) bool { return sess.win.terminalKey(sh.term, mods, key) },
 		OnExit: func(int) {
-			win.Update(func() { sess.shellExited(sh) })
+			win.Update(func() {
+				if sh.far != nil && sh.far.Err() != nil {
+					sess.win.showError("The terminal ended", sh.far.Err())
+				}
+				sess.shellExited(sh)
+			})
 		},
-	})
+	}
+	// A project on another machine has its shell there: the terminal
+	// shows the one that machine's server keeps, which goes on while the
+	// connection is away, and whose screen is the server's to size and
+	// to clear.
+	if l := sess.machine.link; l != nil {
+		sh.far = l.host.OpenTerminal(sess.root)
+		opts.Conn, opts.ResizeByConn = sh.far, true
+		opts.OnClear = func(terminal.Clear) bool {
+			sh.far.Clear()
+			return true
+		}
+	}
+	term, err := terminal.New(opts)
 	if err != nil {
 		log.Printf("terminal: %v", err)
+		if sh.far != nil {
+			sh.far.Close()
+		}
 		return nil
 	}
 	sh.term = term
+	if sh.far != nil {
+		sh.far.Show(term.Resize)
+	}
 	return sh
 }
 
@@ -100,18 +128,23 @@ func (sess *Session) openShellLink(sh *shell, link string) bool {
 	if isURL(link) {
 		return false
 	}
-	// A shell that doesn't report its directory is taken to be where it
-	// started.
-	dir := sh.term.Dir()
-	if dir == "" {
-		dir = sess.root
-	}
-	path, ok := sess.machine.linkedPath(link, dir)
-	if !ok {
-		return true
-	}
+	m := sess.machine
+	dir, home := sh.term.Dir(), m.home.Peek()
 	go func() {
-		pl, err := sess.machine.locate(sess.ctx, path)
+		// A shell that doesn't report its directory is asked for on its
+		// machine, when the link is from it, and else taken to be where
+		// it started.
+		if dir == "" && sh.far != nil && !m.paths.IsAbs(link) && link != "~" && !strings.HasPrefix(link, "~/") {
+			dir, _ = sh.far.Dir(sess.ctx)
+		}
+		if dir == "" {
+			dir = sess.root
+		}
+		path, ok := m.linkedPath(link, dir, home)
+		if !ok {
+			return
+		}
+		pl, err := m.locate(sess.ctx, path)
 		if err != nil || pl.file == "" {
 			return
 		}
@@ -136,11 +169,10 @@ func isURL(link string) bool {
 }
 
 // linkedPath returns the path a program in dir names by link, as it
-// printed it: from the home directory after ~, from dir when relative. ok
-// is false while the home directory isn't known.
-func (m *machine) linkedPath(link, dir string) (path string, ok bool) {
+// printed it: from home, the home directory, after ~, from dir when
+// relative. ok is false while the home directory isn't known.
+func (m *machine) linkedPath(link, dir, home string) (path string, ok bool) {
 	if rest, tilde := strings.CutPrefix(link, "~"); tilde && (rest == "" || strings.HasPrefix(m.paths.ToSlash(rest), "/")) {
-		home := m.home.Peek()
 		return m.paths.Join(home, rest), home != ""
 	}
 	if m.paths.IsAbs(link) {

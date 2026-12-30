@@ -266,8 +266,28 @@ func (w *Window) saveFailed(doc *document.Document, source document.SaveSource, 
 	case errors.Is(err, document.ErrUntitled), errors.Is(err, document.ErrRemoved):
 		w.saveAs(doc, then)
 	default:
-		w.showError("Can't save "+ui.Untrack(func() string { return docTitle(doc) }), err)
+		w.saveError(ui.Untrack(func() string { return docTitle(doc) }), err)
 	}
+}
+
+// saveError tells that saving name failed. A machine out of reach is no
+// fault of the file's, and nothing is lost.
+func (w *Window) saveError(name string, err error) {
+	if errors.Is(err, host.ErrOffline) {
+		w.saveOffline("“" + name + "”")
+		return
+	}
+	w.showError("Can't save "+name, err)
+}
+
+// saveOffline tells that what couldn't be saved, as the window's machine
+// is not connected.
+func (w *Window) saveOffline(what string) {
+	msg := fmt.Sprintf("Can't save %s: %s is not connected", what, w.machine.title())
+	go func() {
+		_, _ = mygo.Dialog.Message(mygo.MessageOptions{Parent: w.native, Type: mygo.MessageInfo, Message: msg,
+			Detail: "Your changes are kept here. Save again once KanCode has reconnected."})
+	}()
 }
 
 // resolveConflict offers to overwrite the file changed on disk, or to
@@ -291,7 +311,7 @@ func (w *Window) resolveConflict(doc *document.Document, source document.SaveSou
 			case 1:
 				doc.OverwriteWithSource(source, func(err error) {
 					if err != nil {
-						w.showError("Can't save "+name, err)
+						w.saveError(name, err)
 						return
 					}
 					w.app.wrote(doc)
@@ -306,58 +326,62 @@ func (w *Window) resolveConflict(doc *document.Document, source document.SaveSou
 
 // saveAs asks where to save doc and saves it there.
 func (w *Window) saveAs(doc *document.Document, then func()) {
-	m, dir := w.machine, w.session.Peek().root
+	m, sess := w.machine, w.session.Peek()
+	dir := sess.root
 	if p := doc.Path().Peek(); p != "" {
 		dir = m.paths.Dir(p)
 	}
 	name := ui.Untrack(func() string { return docTitle(doc) })
+	w.chooseSavePath(dir, name, func(path string) {
+		doc.SaveAs(path, func(to *document.Document, err error) {
+			if err != nil {
+				w.saveError(m.paths.Base(path), err)
+				return
+			}
+			// The document moved to the file, or the file was open as
+			// another, whose tabs take the place of doc's.
+			if to != doc {
+				w.app.moveTabs(doc, to)
+			}
+			w.app.wrote(to)
+			to.Release()
+			if then != nil {
+				then()
+			}
+		})
+	})
+}
+
+// chooseSavePath asks where on the window's machine to save a file,
+// starting at name in dir, and runs chosen with the path; canceling runs
+// nothing. The system's panel only reaches this computer's files: on
+// another machine the quick input asks.
+func (w *Window) chooseSavePath(dir, name string, chosen func(path string)) {
+	m := w.machine
+	if !m.local {
+		if sess := w.session.Peek(); sess.removed.Peek() && m.within(sess.root, dir) {
+			dir = "" // the worktree's directory is gone
+		}
+		w.pickSavePath(dir, name, chosen)
+		return
+	}
 	go func() {
-		path, err := m.chooseSavePath(w.native, dir, name)
+		// A removed worktree's directory is gone: the panel picks one.
+		if _, err := m.Stat(context.Background(), dir); err != nil {
+			dir = ""
+		}
+		// Every file, which Windows' dialog would otherwise leave its type box
+		// empty for.
+		path, err := mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: w.native, DefaultPath: filepath.Join(dir, name),
+			Filters: []mygo.FileFilter{{Name: "All Files", Extensions: []string{"*"}}}})
 		if err != nil {
 			w.showError("Can't save "+name, err)
 			return
 		}
-		if path == "" {
-			return
+		if path != "" {
+			w.native.Update(func() { chosen(path) })
 		}
-		w.native.Update(func() {
-			doc.SaveAs(path, func(to *document.Document, err error) {
-				if err != nil {
-					w.showError("Can't save "+m.paths.Base(path), err)
-					return
-				}
-				// The document moved to the file, or the file was open as
-				// another, whose tabs take the place of doc's.
-				if to != doc {
-					w.app.moveTabs(doc, to)
-				}
-				w.app.wrote(to)
-				to.Release()
-				if then != nil {
-					then()
-				}
-			})
-		})
 	}()
-}
-
-// chooseSavePath asks, over the window parent, where on the machine to
-// save a file, starting at name in dir, and returns "" when canceled. It
-// waits for the answer: not on the main thread. The system's panel only
-// reaches this computer's files; on another machine nothing chooses a
-// place yet, which fails with errors.ErrUnsupported.
-func (m *machine) chooseSavePath(parent *mygo.Window, dir, name string) (string, error) {
-	if !m.local {
-		return "", fmt.Errorf("choose where to save on another machine: %w", errors.ErrUnsupported)
-	}
-	// A removed worktree's directory is gone: the panel picks one.
-	if _, err := m.Stat(context.Background(), dir); err != nil {
-		dir = ""
-	}
-	// Every file, which Windows' dialog would otherwise leave its type box
-	// empty for.
-	return mygo.Dialog.Save(mygo.SaveDialogOptions{Parent: parent, DefaultPath: filepath.Join(dir, name),
-		Filters: []mygo.FileFilter{{Name: "All Files", Extensions: []string{"*"}}}})
 }
 
 // showError tells the user an operation failed.
@@ -403,6 +427,11 @@ func init() {
 		&command{id: "workbench.action.files.saveAll", category: "File", title: "Save All",
 			run: func(w *Window) {
 				dirty := slices.DeleteFunc(w.shownDocs(), func(d *document.Document) bool { return !d.Dirty().Peek() })
+				if n := len(dirty); n > 1 && w.machine.conn.Peek().phase != connOnline {
+					// Told once, of all of them.
+					w.saveOffline(fmt.Sprintf("%d files", n))
+					return
+				}
 				w.saveThen(dirty, func() {})
 			}},
 		// VS Code binds ⌥⌘S to this ID of Save All.

@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"errors"
 	"log"
 	"slices"
 
@@ -25,6 +26,13 @@ type machine struct {
 	// reaches too: the Trash, the file manager, the system's panels and
 	// viewers.
 	local bool
+	// id names a remote machine in what the app remembers, as ssh is
+	// given it (remote.Target.String); "" for this computer. link keeps
+	// it connected, and conn is the connection's state for the views:
+	// always connected for this computer.
+	id   string
+	link *link
+	conn *ui.Signal[connState]
 
 	docs    *document.Registry
 	history *localhistory.Store
@@ -53,14 +61,18 @@ type gitCheck struct {
 
 // newLocalMachine returns this computer.
 func newLocalMachine(a *App) *machine {
-	return newMachine(a, local.New(), true, userFile("Backups"), historyDir())
+	m := newMachine(a, local.New(), userFile("Backups"), historyDir())
+	m.local = true
+	m.readInfo()
+	return m
 }
 
 // newMachine returns the machine of h, whose backups and local history
 // are kept in the directories given.
-func newMachine(a *App, h host.Host, isLocal bool, backupDir, historyDir string) *machine {
+func newMachine(a *App, h host.Host, backupDir, historyDir string) *machine {
 	m := &machine{
-		Host: h, app: a, paths: h.Paths(), local: isLocal,
+		Host: h, app: a, paths: h.Paths(),
+		conn: ui.NewSignalFunc(connState{}, nil),
 		home: ui.NewSignal(""),
 		git:  ui.NewSignalFunc(gitCheck{}, nil),
 	}
@@ -68,18 +80,25 @@ func newMachine(a *App, h host.Host, isLocal bool, backupDir, historyDir string)
 	m.docs = document.NewRegistry(a.post, h, m.paths, backupDir)
 	m.docs.SetOnSave(localhistory.MaxFileSize, m.onDocumentSaved)
 	m.docs.SetOnMove(m.history.Move)
+	return m
+}
+
+// readInfo reads the machine's home directory and its git, for the
+// views, as the machine is first reached.
+func (m *machine) readInfo() {
 	go func() {
-		if info, err := h.Info(context.Background()); err == nil {
-			a.post(func() { m.home.Set(info.Home) })
+		if info, err := m.Info(context.Background()); err == nil {
+			m.app.post(func() { m.home.Set(info.Home) })
 		}
 	}()
 	// Started from Finder, the login shell's PATH takes a moment to read,
 	// and git is checked once it is: both while the app starts.
 	go func() {
-		version, err := h.GitVersion(context.Background())
-		a.post(func() { m.git.Set(gitCheck{done: true, version: version, err: err}) })
+		version, err := m.GitVersion(context.Background())
+		if !errors.Is(err, host.ErrOffline) {
+			m.app.post(func() { m.git.Set(gitCheck{done: true, version: version, err: err}) })
+		}
 	}()
-	return m
 }
 
 // restoreBackups brings back the documents with unsaved changes the app

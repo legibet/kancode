@@ -44,6 +44,9 @@ type savedState struct {
 	FontZoom          int                      `json:"fontZoom"`                    // points the code's font is off settings.json's (zoomCode)
 	TimelineHideLocal bool                     `json:"timelineHideLocal,omitempty"` // hide Local History in Timeline
 	TimelineHideGit   bool                     `json:"timelineHideGit,omitempty"`   // hide Git History in Timeline
+	// Client names this KanCode to the servers of the machines it
+	// connects to (remote.NewHost), made up as the first one is.
+	Client string `json:"client,omitempty"`
 }
 
 // savedOpen is a window open as the state was saved: its number, and its
@@ -154,7 +157,9 @@ func (a *App) saveState() {
 		if w.root != "" {
 			a.remember(w)
 			st.Windows = append(st.Windows, savedOpen{Slot: w.slot, Project: w.projectKey()})
-		} else if s := w.session.Peek().snapshot(); len(s.Groups) > 0 {
+		} else if w.waiting != "" {
+			st.Windows = append(st.Windows, savedOpen{Slot: w.slot, Project: w.waiting})
+		} else if s := w.session.Peek().snapshot(); len(s.Groups) > 0 && w.machine.local {
 			// A window without a project keeps its tabs itself.
 			st.Windows = append(st.Windows, savedOpen{Slot: w.slot, Session: s})
 		}
@@ -215,9 +220,9 @@ func writeAtomic(path string, data []byte) error {
 // window without a project.
 func (w *Window) projectKey() string {
 	if w.commonDir != "" {
-		return w.commonDir
+		return w.machine.key(w.commonDir)
 	}
-	return w.root
+	return w.machine.key(w.root)
 }
 
 // moveProject has the project remembered by the key from, a plain

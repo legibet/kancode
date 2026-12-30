@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/legibet/kancode/internal/host"
 )
@@ -48,7 +47,7 @@ func TestTerminalLinks(t *testing.T) {
 		if isURL(tc.link) {
 			t.Errorf("%q is taken for a URL", tc.link)
 		}
-		path, ok := m.linkedPath(tc.link, tc.dir)
+		path, ok := m.linkedPath(tc.link, tc.dir, home)
 		if !ok {
 			t.Errorf("linkedPath(%q, %q) names no path", tc.link, tc.dir)
 			continue
@@ -82,11 +81,10 @@ func TestTerminalURLs(t *testing.T) {
 // A path of another machine is of its own form and home, whatever this
 // computer's are.
 func TestLinkedPathPOSIX(t *testing.T) {
-	m := &machine{paths: host.POSIX, home: ui.NewSignal("")}
-	if path, ok := m.linkedPath("~/a.go", "/work"); ok {
+	m := &machine{paths: host.POSIX}
+	if path, ok := m.linkedPath("~/a.go", "/work", ""); ok {
 		t.Errorf("found %q in a home directory not known yet", path)
 	}
-	m.home.Set("/home/me")
 	for link, want := range map[string]string{
 		"~":          "/home/me",
 		"~/a.go:3":   "/home/me/a.go:3",
@@ -94,7 +92,7 @@ func TestLinkedPathPOSIX(t *testing.T) {
 		"/etc/fstab": "/etc/fstab",
 		"../b.go":    "/b.go",
 	} {
-		if path, ok := m.linkedPath(link, "/work"); !ok || path != want {
+		if path, ok := m.linkedPath(link, "/work", "/home/me"); !ok || path != want {
 			t.Errorf("linkedPath(%q) = %q, %v; want %q", link, path, ok, want)
 		}
 	}

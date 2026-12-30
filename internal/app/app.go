@@ -4,6 +4,7 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"io/fs"
 	"log"
@@ -22,6 +23,7 @@ import (
 	"github.com/legibet/kancode/internal/host"
 	"github.com/legibet/kancode/internal/keymap"
 	"github.com/legibet/kancode/internal/preview"
+	"github.com/legibet/kancode/internal/remote"
 	"github.com/legibet/kancode/internal/settings"
 )
 
@@ -44,8 +46,12 @@ type App struct {
 	launchFiles []string
 
 	// local is this computer, the machine of the projects on its disks
-	// and of KanCode's own files.
+	// and of KanCode's own files. remotes are the machines reached over
+	// SSH that have a window, by their id, and run names this run of the
+	// app to their servers.
 	local               *machine
+	remotes             map[string]*machine
+	run                 string
 	localHistoryEnabled *ui.Signal[bool]
 	timelineHideLocal   *ui.Signal[bool]
 	timelineHideGit     *ui.Signal[bool]
@@ -79,6 +85,8 @@ func Run() {
 	a.timelineHideLocal = ui.NewSignal(a.state.TimelineHideLocal)
 	a.timelineHideGit = ui.NewSignal(a.state.TimelineHideGit)
 	a.local = newLocalMachine(a)
+	a.remotes = map[string]*machine{}
+	a.run = rand.Text()
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		a.openArgs(args, workingDir)
 	})
@@ -129,7 +137,10 @@ func Run() {
 	// The windows' terminals closed with them. A program that ignores the
 	// hangup is killed 2 seconds later, by this process, which stays until
 	// then.
-	mygo.App.OnQuit(func() { terminal.WaitClosed(3 * time.Second) })
+	mygo.App.OnQuit(func() {
+		a.byeAll()
+		terminal.WaitClosed(3 * time.Second)
+	})
 	mygo.App.WhenReady(func() {
 		a.installMenu()
 		for _, m := range a.machines() {
@@ -143,11 +154,20 @@ func Run() {
 		var paths []opening
 		a.restoring = map[string]int{}
 		for _, o := range a.state.Windows {
-			if o.Session != nil {
+			sp := a.state.Projects[o.Project]
+			switch id, key := splitKey(o.Project); {
+			case o.Session != nil:
 				a.newEmptyWindow(a.local, o.Slot, o.Session)
-			} else if sp := a.state.Projects[o.Project]; sp != nil {
+			case sp == nil:
+			case id == "":
 				paths = append(paths, opening{o.Slot, o.Project, sp.Shown})
 				a.restoring[o.Project] = o.Slot
+			default:
+				// A project on another machine opens in its window as
+				// the machine is reached, which the window shows.
+				if t, err := remote.ParseTarget(id); err == nil {
+					a.openRemote(t, opening{o.Slot, key, sp.Shown})
+				}
 			}
 		}
 		for _, p := range append(argPaths(os.Args[1:], wd), a.launchFiles...) {
@@ -223,7 +243,9 @@ func argPaths(args []string, workingDir string) []string {
 }
 
 // machines returns the machines the app has projects on.
-func (a *App) machines() []*machine { return []*machine{a.local} }
+func (a *App) machines() []*machine {
+	return append([]*machine{a.local}, slices.Collect(maps.Values(a.remotes))...)
+}
 
 // place is where a path opens: a project's directory on its machine, the
 // repository of its worktree (nil for a plain directory), and the file
@@ -239,9 +261,9 @@ type place struct {
 // key returns what the state knows pl's project by, as projectKey.
 func (pl place) key() string {
 	if pl.repo != nil {
-		return pl.repo.CommonDir
+		return pl.machine.key(pl.repo.CommonDir)
 	}
-	return pl.dir
+	return pl.machine.key(pl.dir)
 }
 
 // locate finds the place of path on the machine, a directory or a file
@@ -499,6 +521,9 @@ func (a *App) windowClosed(w *Window) {
 		a.focused = nil
 	}
 	a.windows = slices.DeleteFunc(a.windows, func(x *Window) bool { return x == w })
+	if !a.quitting {
+		a.left(w.machine)
+	}
 	a.saveSoon()
 	if !a.quitting && a.windowless() {
 		a.noWindows()

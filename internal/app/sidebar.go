@@ -5,7 +5,6 @@ import (
 	"runtime"
 	"slices"
 	"strings"
-	"sync"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -241,30 +240,12 @@ func (w *Window) projectLists(done func()) {
 		w.worktreeList(done)
 		ui.Box().Style(menuSeparator)
 	})
-	// The folders of those remembered are looked for off the main thread,
-	// as Open Recent does, all at once: each may wait for its disk.
 	recent := ui.NewSignalFunc([]recentProject(nil), nil)
 	all := slices.DeleteFunc(w.app.recentProjects(w), func(p recentProject) bool { return p.key == w.projectKey() })
-	m, ctx := w.app.local, w.session.Peek().ctx
+	a, ctx := w.app, w.session.Peek().ctx
 	go func() {
-		dirs := make([]string, len(all)) // "" for a project gone
-		var wg sync.WaitGroup
-		for i, p := range all {
-			wg.Go(func() {
-				if dir, err := m.ProjectDir(ctx, p.key, p.path); err == nil {
-					dirs[i] = dir
-				}
-			})
-		}
-		wg.Wait()
-		var there []recentProject
-		for i, p := range all {
-			if dirs[i] != "" && len(there) < 8 {
-				p.path = dirs[i]
-				there = append(there, p)
-			}
-		}
-		w.native.Update(func() { recent.Set(there) })
+		there := a.projectsThere(ctx, all)
+		w.native.Update(func() { recent.Set(there[:min(len(there), 8)]) })
 	}()
 	ui.Show(func() bool { return len(recent.Get()) > 0 }, func() {
 		ui.Text("Recent Projects").Style(menuTitle)
@@ -273,9 +254,9 @@ func (w *Window) projectLists(done func()) {
 			// Open Recent.
 			open := func(newWindow bool) {
 				done()
-				w.switchProject(p.path, newWindow)
+				w.switchProject(p, newWindow)
 			}
-			ui.Row().Style(menuItem).Role(ui.RoleButton).Focusable().Label(p.name).Tooltip(m.abbreviateHome(p.path)).
+			ui.Row().Style(menuItem).Role(ui.RoleButton).Focusable().Label(p.name).Tooltip(p.shown).
 				OnClick(func() { open(ui.Current().Modifiers() == ui.Cmd) }).
 				OnKey(func(ev ui.KeyEvent) bool {
 					if ev.Key == ui.KeyEnter && ev.Mods == ui.Cmd {

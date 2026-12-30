@@ -46,6 +46,7 @@ var (
 	icSplit        = icon("columns-2")
 	icRows         = icon("rows-2")
 	icTerminal     = icon("terminal")
+	icServer       = icon("server")
 	icPanelBottom  = icon("panel-bottom")
 	icPanelRight   = icon("panel-right")
 	icEye          = icon("eye")

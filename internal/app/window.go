@@ -39,6 +39,9 @@ type Window struct {
 	// directory; "" without a project.
 	root      string
 	commonDir string // the repository's, "" for a plain directory
+	// waiting is the key of the project the window opens once its machine
+	// is reached (openRemote), which it is saved as showing meanwhile.
+	waiting   string
 	worktrees *ui.Signal[[]git.Worktree]
 	bare      bool                     // a bare repository's, whose worktrees are all linked; set with worktrees
 	sessions  map[string]*Session      // by worktree root
@@ -69,6 +72,7 @@ type Window struct {
 	panelWidth  *ui.Signal[float32] // docked on the right
 
 	quick  *quickInput
+	ssh    sshQuestions
 	rootEl ui.Element
 
 	ctx       *ui.Context
@@ -221,6 +225,7 @@ func (w *Window) view() {
 		}
 		w.app.saveSoon()
 	})
+	w.followConnection()
 	// The quick input, a commit's card and popovers are layers of their
 	// own, outside the root, which keep the focus while it is in them.
 	// Anywhere else it is nowhere, as once a layer closes whose opener is
@@ -275,7 +280,8 @@ func (w *Window) noProjectView() {
 
 // emptyView is a window showing nothing: the band of the window
 // controls, and the ways to open a project, kept quiet, as the quick
-// input mostly lists the projects used lately over them.
+// input mostly lists the projects used lately over them; or of a remote
+// machine, the connection to it.
 func (w *Window) emptyView() {
 	bar := ui.Current().TitleBar()
 	ui.Column().Style(fill, s.Background(s.Palette.Background)).Children(func() {
@@ -283,17 +289,25 @@ func (w *Window) emptyView() {
 			s.Dynamic(func() s.Attr { return s.PaddingLeft(bar.Get().Left + 8) })).Children(w.menuButton)
 		ui.Column().Style(grow, s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(2),
 			s.PaddingBottom(chromeHeight)).Children(func() {
+			if !w.machine.local {
+				w.connectionView()
+				return
+			}
 			for _, a := range []struct{ id, label string }{
 				{"workbench.action.openRecent", "Open Recent…"},
 				{"workbench.action.files.openFileFolder", "Open Folder…"},
 			} {
-				ui.Row().Style(emptyAction).Role(ui.RoleButton).Focusable().Label(a.label).
-					OnClick(func() { w.runCommand(a.id) }).Children(func() {
-					ui.Text(a.label).Style(s.Grow(1))
-					ui.Text(w.app.shortcutLabel(a.id)).Style(keycap)
-				})
+				action(a.label, w.app.shortcutLabel(a.id), func() { w.runCommand(a.id) })
 			}
 		})
+	})
+}
+
+// action is a row of an empty window that does something, with its key.
+func action(name, key string, run func()) {
+	ui.Row().Style(emptyAction).Role(ui.RoleButton).Focusable().Label(name).OnClick(run).Children(func() {
+		ui.Text(name).Style(ellipsis, s.Grow(1))
+		ui.Text(key).Style(keycap)
 	})
 }
 

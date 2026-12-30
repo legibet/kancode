@@ -124,7 +124,7 @@ func init() {
 		&command{id: "workbench.action.openGlobalKeybindings", category: "Preferences", title: "Open Keyboard Shortcuts (JSON)",
 			run: (*Window).openKeybindings},
 		&command{id: "workbench.action.files.openFileFolder", category: "File", title: "Open Folder…",
-			run: func(w *Window) { w.app.openFolder() }},
+			run: (*Window).openFolder},
 		&command{id: "update.checkForUpdates", category: "Help", title: "Check for Updates…",
 			run: func(*Window) { updater.CheckForUpdates() }},
 	)

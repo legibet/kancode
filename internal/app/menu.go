@@ -29,6 +29,9 @@ func (a *App) installMenu() {
 					a.openFolder()
 				case "workbench.action.openRecent", "workbench.action.newWindow":
 					a.openEmpty()
+				case "kancode.remote.connect":
+					a.openEmpty()
+					a.focused.runCommand(id)
 				}
 				return
 			}
@@ -49,6 +52,7 @@ func (a *App) installMenu() {
 		sep(),
 		item("workbench.action.files.openFileFolder", "Open Folder…"),
 		item("workbench.action.openRecent", "Open Recent…"),
+		item("kancode.remote.connect", "Connect to Host…"),
 		sep(),
 		item("workbench.action.files.save", "Save"),
 		item("workbench.action.files.saveAs", "Save As…"),

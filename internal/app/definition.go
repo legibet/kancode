@@ -112,7 +112,7 @@ func (sess *Session) goToDefinition(t *Tab, offset int) {
 		sess.win.native.Update(func() {
 			stopTimer()
 			gaveUp := ctx.Err() != nil
-			if q.fixed == waiting {
+			if q.fixed.Peek() == waiting {
 				q.close(false)
 			}
 			cancel()

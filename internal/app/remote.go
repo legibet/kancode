@@ -1,0 +1,382 @@
+package app
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/legibet/kancode/internal/host"
+	"github.com/legibet/kancode/internal/remote"
+)
+
+// A machine reached over SSH (docs/remote.md) is connected as its first
+// window opens and stays so while it has one: a connection lost, as a
+// laptop sleeps or changes networks, is made again by itself, and
+// everything of the machine the app holds here (documents with their
+// unsaved text, tabs, the file list) stays meanwhile.
+
+// connPhase is where a machine's connection is.
+type connPhase int
+
+const (
+	connOnline       connPhase = iota // connected, as this computer always is
+	connConnecting                    // being connected, for the first time or as the user asks
+	connReconnecting                  // lost, and tried again by itself
+	connFailed                        // given up, until the user asks again
+)
+
+// connState is a machine's connection, for the views.
+type connState struct {
+	phase connPhase
+	// step says what connecting is at, as installing the server, and
+	// done how far, from 0 to 1, when that is known.
+	step string
+	done float64
+	err  error // why it is not connected
+}
+
+// link keeps a remote machine connected.
+type link struct {
+	m      *machine
+	target remote.Target
+	host   *remote.Host
+	stop   context.CancelFunc
+	retry  chan struct{} // the user asks to try now
+
+	mu      sync.Mutex
+	state   connState
+	changed chan struct{} // closed as state changes
+	// unasked says the attempt under way is the link's own, to connect
+	// again: what ssh asks in it is turned down, not put to a user in
+	// the middle of typing something else. declined says a question of
+	// the attempt was turned down, by the user or so.
+	unasked, declined bool
+}
+
+// errSignIn is why a machine is not connected again by itself.
+var errSignIn = errors.New("connecting again needs you to sign in")
+
+// retryDelays are the waits between the attempts to connect again, the
+// last one from then on.
+var retryDelays = []time.Duration{0, time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second, 30 * time.Second}
+
+// run connects the machine and keeps it so until ctx ends. A connection
+// lost is made again unasked, for as long as that takes; a failure waits
+// for the user before the machine was ever connected, and once ssh asks
+// something: connecting again as the user asks then puts ssh's questions
+// to them.
+func (l *link) run(ctx context.Context) {
+	dialer := &remote.Dialer{
+		Servers: remote.Servers{Dir: os.Getenv("KANCODE_SERVER_DIR"), Cache: userFile("Servers")},
+	}
+	if askpass, err := remote.ServeAskpass(l.ask); err != nil {
+		log.Printf("ssh askpass: %v", err) // ssh then fails where it has to ask
+	} else {
+		defer askpass.Close()
+		dialer.Askpass = askpass.Env
+	}
+	was := false  // connected once
+	asked := true // the user asked for the attempt
+	for attempt := 0; ; attempt++ {
+		phase := connConnecting
+		if !asked {
+			phase = connReconnecting
+		}
+		l.set(connState{phase: phase, step: "Connecting…"})
+		dialer.Progress = func(step string, done float64) { l.set(connState{phase: phase, step: step, done: done}) }
+		l.mu.Lock()
+		l.unasked, l.declined = !asked, false
+		l.mu.Unlock()
+		lost, err := l.connect(ctx, dialer)
+		if ctx.Err() != nil {
+			return
+		}
+		if err == nil {
+			was, asked, attempt = true, false, 0
+			l.set(connState{})
+			l.m.app.post(l.m.cameOnline)
+			select {
+			case <-lost:
+			case <-ctx.Done():
+				return
+			}
+			err = host.ErrOffline
+		}
+		l.mu.Lock()
+		declined := l.declined
+		l.mu.Unlock()
+		if !was || declined {
+			if declined && !asked {
+				err = errSignIn
+			}
+			l.set(connState{phase: connFailed, err: err})
+			select {
+			case <-l.retry:
+			case <-ctx.Done():
+				return
+			}
+			asked, attempt = true, 0
+			continue
+		}
+		asked = false
+		l.set(connState{phase: connReconnecting, err: err})
+		select {
+		case <-time.After(retryDelays[min(attempt, len(retryDelays)-1)]):
+		case <-l.retry:
+			asked, attempt = true, 0
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (l *link) connect(ctx context.Context, d *remote.Dialer) (lost <-chan struct{}, err error) {
+	conn, err := d.Dial(ctx, l.target)
+	if err != nil {
+		return nil, err
+	}
+	return l.host.Attach(ctx, conn)
+}
+
+func (l *link) set(st connState) {
+	l.mu.Lock()
+	l.state = st
+	close(l.changed)
+	l.changed = make(chan struct{})
+	l.mu.Unlock()
+	l.m.app.post(func() { l.m.conn.Set(st) })
+}
+
+// ask puts a question of ssh's to the user, in a window of the machine.
+func (l *link) ask(q remote.Question) (string, bool) {
+	type answer struct {
+		text string
+		ok   bool
+	}
+	// ssh asks for a password again as often as it takes one: once
+	// turned down, so is the rest of the attempt.
+	l.mu.Lock()
+	l.declined = l.declined || l.unasked
+	declined := l.declined
+	l.mu.Unlock()
+	if declined {
+		return "", false
+	}
+	got := make(chan answer, 1)
+	l.m.app.post(func() {
+		ws := l.m.windows()
+		if len(ws) == 0 {
+			got <- answer{}
+			return
+		}
+		ws[len(ws)-1].askSSH(q, func(text string, ok bool) { got <- answer{text, ok} })
+	})
+	a := <-got
+	if !a.ok {
+		l.mu.Lock()
+		l.declined = true
+		l.mu.Unlock()
+	}
+	return a.text, a.ok
+}
+
+// online waits for the machine to be connected, however long that takes:
+// until ctx ends.
+func (m *machine) online(ctx context.Context) error {
+	l := m.link
+	if l == nil {
+		return nil
+	}
+	for {
+		l.mu.Lock()
+		st, changed := l.state, l.changed
+		l.mu.Unlock()
+		if st.phase == connOnline {
+			return nil
+		}
+		select {
+		case <-changed:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// reconnect tries to connect the machine now, as the user asks.
+func (m *machine) reconnect() {
+	if l := m.link; l != nil {
+		select {
+		case l.retry <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// cameOnline follows the machine's being connected, for the first time
+// or again: what the app holds of it may be behind. The sessions shown
+// watch again by themselves (activate), and read all they show as they
+// do.
+func (m *machine) cameOnline() {
+	m.readInfo()
+	m.docs.CheckAll()
+}
+
+// title names the machine in a window: the host, without the user and
+// port ssh is given.
+func (m *machine) title() string {
+	if m.link == nil {
+		return ""
+	}
+	return m.link.target.Host
+}
+
+// key returns what the state knows a project of the machine by: its
+// path on this computer, and the machine before it on another.
+func (m *machine) key(path string) string {
+	if m.id == "" || path == "" {
+		return path
+	}
+	return "ssh://" + m.id + path
+}
+
+// splitKey returns the machine and path of a project's key, "" for this
+// computer. A path on a remote machine starts with a slash, which no
+// target holds.
+func splitKey(key string) (id, path string) {
+	rest, ok := strings.CutPrefix(key, "ssh://")
+	if !ok {
+		return "", key
+	}
+	i := strings.Index(rest, "/")
+	if i < 0 {
+		return rest, ""
+	}
+	return rest[:i], rest[i:]
+}
+
+// remoteMachine returns the machine t names, which it starts connecting
+// to if the app has nothing of it yet.
+func (a *App) remoteMachine(t remote.Target) *machine {
+	id := t.String()
+	if m := a.remotes[id]; m != nil {
+		return m
+	}
+	// What the app keeps of a machine is kept by its name, under one a
+	// file system takes.
+	sum := sha256.Sum256([]byte(id))
+	dir := userFile(filepath.Join("Remote", hex.EncodeToString(sum[:8])))
+	if a.state.Client == "" {
+		a.state.Client = rand.Text()
+		a.saveSoon()
+	}
+	h := remote.NewHost(a.state.Client, a.run)
+	m := newMachine(a, h, filepath.Join(dir, "Backups"), filepath.Join(dir, "History"))
+	m.id = id
+	ctx, stop := context.WithCancel(context.Background())
+	m.link = &link{m: m, target: t, host: h, stop: stop, retry: make(chan struct{}, 1),
+		state: connState{phase: connConnecting}, changed: make(chan struct{})}
+	m.conn.Set(m.link.state)
+	a.remotes[id] = m
+	m.restoreBackups()
+	m.history.PruneAsync()
+	go m.link.run(ctx)
+	return m
+}
+
+// left follows a window of the machine closing. A remote machine no
+// window shows any more is let go of: the server there is told, and
+// stops what it ran for this KanCode.
+func (a *App) left(m *machine) {
+	if m.link == nil || len(m.windows()) > 0 || a.remotes[m.id] != m {
+		return
+	}
+	delete(a.remotes, m.id)
+	m.history.Flush()
+	if err := m.docs.Flush(); err != nil {
+		log.Printf("back up documents of %s: %v", m.id, err)
+	}
+	go m.link.bye()
+}
+
+// bye tells the server the app is done with the machine, and ends the
+// connection.
+func (l *link) bye() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	l.host.Bye(ctx)
+	l.stop()
+}
+
+// byeAll lets go of every remote machine as the app quits, waiting
+// shortly for their servers to hear of it: one that does not keeps what
+// it ran for a while, as for a connection lost.
+func (a *App) byeAll() {
+	var all sync.WaitGroup
+	for _, m := range a.remotes {
+		all.Go(m.link.bye)
+	}
+	all.Wait()
+}
+
+// openRemote opens path on the machine t names, in a window of its own
+// that shows the connection being made: a folder as a project, a file
+// where show puts it, and with no path what the user chooses there. A
+// project restored, known by key, opens in the window numbered slot, in
+// the worktree it showed last.
+func (a *App) openRemote(t remote.Target, o opening) *Window {
+	m := a.remoteMachine(t)
+	w := a.newEmptyWindow(m, o.slot, nil)
+	w.waiting = m.key(o.project)
+	w.native.Focus()
+	ctx := w.session.Peek().ctx // the window's session without a folder ends with it, or as a project loads
+	go func() {
+		if m.online(ctx) != nil {
+			return
+		}
+		if o.path == "" && o.project == "" {
+			a.post(func() {
+				if ctx.Err() == nil {
+					w.openRemoteFolder()
+				}
+			})
+			return
+		}
+		path := o.path
+		if o.project != "" {
+			if dir, err := m.ProjectDir(ctx, o.project, path); err == nil {
+				path = dir
+			}
+		}
+		pl, err := m.locate(ctx, path)
+		a.post(func() {
+			switch {
+			case ctx.Err() != nil:
+			case err != nil:
+				w.showError(fmt.Sprintf("Can't open “%s” on %s", path, m.title()), err)
+			case pl.file != "":
+				a.show(pl, 0)
+			default:
+				if x := a.windowShowing(pl); x != nil {
+					x.native.Focus()
+					w.native.Close()
+					return
+				}
+				// The unsaved changes w showed meanwhile go to the project's
+				// tabs, and those it doesn't take beside them.
+				m.unclaimed = append(m.unclaimed, w.dirtyHere()...)
+				a.showIn(w, pl)
+				a.showLeftUnclaimed()
+			}
+		})
+	}()
+	return w
+}

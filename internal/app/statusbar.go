@@ -15,11 +15,13 @@ var (
 	statusItem = s.Of(noWrap, s.FontFeatures("tnum"))
 )
 
-// statusBar is the quiet bar under the editor: the branch, modes,
+// statusBar is the quiet bar under the editor: the machine of a remote
+// project, the branch, modes,
 // anomalies and the active file on the left, the focused editor's
 // position and format on the right.
 func (w *Window) statusBar() {
 	ui.Row().Style(statusBar).Children(func() {
+		w.remoteItem()
 		ui.DynamicOn(w.session.Get, (*Session).branchItem)
 		// Empty, the text would still take a gap of the bar.
 		ui.Show(func() bool { return w.chord.Get() != "" }, func() {
