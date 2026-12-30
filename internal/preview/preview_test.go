@@ -183,6 +183,35 @@ func TestParagraphHTML(t *testing.T) {
 	}
 }
 
+func TestMarkdownDollarMath(t *testing.T) {
+	cases := []struct {
+		src  string
+		want []string
+	}{
+		{"Use $HOME/$USER for config.", nil},
+		{"Export $HOME,$PATH before running.", nil},
+		{"Evaluate $x + y = z$ inline.", []string{"x + y = z"}},
+	}
+	for _, c := range cases {
+		d := parser.New(previewExtensions)
+		d.Set(c.src)
+		var got []string
+		for i := range d.Len() {
+			for _, in := range d.Inlines(i) {
+				if in.Kind == parser.Math {
+					if in.Display {
+						t.Errorf("%q: got display math %q, want inline only", c.src, in.Text)
+					}
+					got = append(got, in.Text)
+				}
+			}
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%q: inline math = %q, want %q", c.src, got, c.want)
+		}
+	}
+}
+
 func TestBlockingFeatures(t *testing.T) {
 	got := blockingFeatures([]string{"@keyframes", "filter", "selector #m [data-look]", "<foreignObject>", "@font-face"})
 	if !slices.Equal(got, []string{"<foreignObject>", "@font-face"}) {

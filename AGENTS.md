@@ -34,7 +34,7 @@ go tool mygo dev          # run with live reload
 
 ## MyGo
 
-Pinned to `github.com/egoist/mygo v1.0.0-beta.18`. Inspect its source, `docs/`, and `examples/` directly via `go list -m -f '{{.Dir}}' github.com/egoist/mygo` instead of guessing APIs.
+Pinned to `github.com/egoist/mygo v1.0.0-beta.19`. Inspect its source, `docs/`, and `examples/` directly via `go list -m -f '{{.Dir}}' github.com/egoist/mygo` instead of guessing APIs.
 
 ## Design Docs
 
@@ -47,7 +47,7 @@ Read the relevant document before changing behavior in its area:
 - [docs/git-and-diff.md](docs/git-and-diff.md): Git CLI invariants, snapshot-checked writes, merge-base comparison, and single-file diff layout rules.
 - [docs/search-and-symbols.md](docs/search-and-symbols.md): fuzzy scorer choice, pure-Go search trade-offs, non-LSP tree-sitter symbols, and standalone grammar imports.
 - [docs/previews.md](docs/previews.md): native Markdown rendering, lazy hidden-WebView Mermaid/MathJax renderer, and system WebView PDF viewer.
-- [docs/platform-constraints.md](docs/platform-constraints.md): verified MyGo `v1.0.0-beta.18`, Git, macOS/Windows/Linux, and `mygo-automation` constraints behind current workarounds.
+- [docs/platform-constraints.md](docs/platform-constraints.md): verified MyGo `v1.0.0-beta.19`, Git, macOS/Windows/Linux, and `mygo-automation` constraints behind current workarounds.
 
 ## Releases
 
