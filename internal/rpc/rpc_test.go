@@ -61,6 +61,22 @@ func (s service) Block(ctx context.Context) error {
 
 func (service) Size(_ context.Context, data []byte) (int, error) { return len(data), nil }
 
+// Double answers each point it is sent until one is the stop, and
+// returns how many it took.
+func (service) Double(ctx context.Context, stop point, in <-chan point, emit func(point)) (int, error) {
+	for n := 0; ; n++ {
+		select {
+		case p := <-in:
+			if p == stop {
+				return n, nil
+			}
+			emit(point{2 * p.X, 2 * p.Y})
+		case <-ctx.Done():
+			return n, ctx.Err()
+		}
+	}
+}
+
 // Version returns a result with its error, as a check that found
 // something it can't use.
 func (service) Version(context.Context) (string, error) { return "1.0", errBusy }
@@ -155,6 +171,43 @@ func TestStreamDeliversItemsInOrderBeforeResults(t *testing.T) {
 	}
 	if want := []point{{0, 0}, {1, 1}, {2, 4}}; !slices.Equal(got, want) || n != 3 {
 		t.Errorf("got %v and %d, want %v and 3", got, n, want)
+	}
+}
+
+func TestPipeSendsTheMethodWhatTheCallerFeedsInOrder(t *testing.T) {
+	c := connect(t, service{})
+	feed := make(chan point)
+	var got []point
+	var n int
+	go func() {
+		for i := range 100 {
+			feed <- point{i, -i}
+		}
+		feed <- point{-1, -1}
+	}()
+	err := c.Pipe(context.Background(), "T.Double", []any{point{-1, -1}}, feed, func(p point) { got = append(got, p) }, &n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n != 100 || len(got) != 100 || got[0] != (point{0, 0}) || got[99] != (point{198, -198}) ||
+		!slices.IsSortedFunc(got, func(a, b point) int { return a.X - b.X }) {
+		t.Errorf("took %d and answered %v", n, got)
+	}
+}
+
+func TestPipeEndsWithItsContextWhileNothingIsFed(t *testing.T) {
+	c := connect(t, service{})
+	ctx, cancel := context.WithCancel(context.Background())
+	feed := make(chan point)
+	answered := make(chan struct{})
+	go func() {
+		feed <- point{1, 1}
+		<-answered
+		cancel()
+	}()
+	err := c.Pipe(ctx, "T.Double", []any{point{-1, -1}}, feed, func(point) { close(answered) })
+	if !errors.Is(err, context.Canceled) {
+		t.Errorf("got %v, want the context's error", err)
 	}
 }
 

@@ -24,7 +24,10 @@
 // both.
 //
 // Calls are separate streams, which arrive in no order: what must stay
-// in order goes through one call.
+// in order goes through one call. A method takes what its caller sends
+// while it runs, as what is typed into a terminal, from at most one
+// argument of a type <-chan T: the values the caller's channel gives
+// (Client.Pipe), in order.
 package rpc
 
 import (
@@ -36,6 +39,7 @@ import (
 	"io"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/yamux"
@@ -52,21 +56,21 @@ var ErrLost = fmt.Errorf("%w under a call", ErrClosed)
 // link is a call's stream, which remembers the connection failing it.
 type link struct {
 	st  *yamux.Stream
-	err error
+	err atomic.Pointer[error]
 }
 
 func (l *link) Read(p []byte) (int, error) {
 	n, err := l.st.Read(p)
-	if err != nil && l.err == nil {
-		l.err = err
+	if err != nil {
+		l.err.CompareAndSwap(nil, &err)
 	}
 	return n, err
 }
 
 func (l *link) Write(p []byte) (int, error) {
 	n, err := l.st.Write(p)
-	if err != nil && l.err == nil {
-		l.err = err
+	if err != nil {
+		l.err.CompareAndSwap(nil, &err)
 	}
 	return n, err
 }
@@ -122,9 +126,12 @@ var (
 // method is a method served.
 type method struct {
 	fn     reflect.Value
-	args   []reflect.Type // after the context; the stream's among them
+	args   []reflect.Type // after the context; the stream's and the feed's among them
 	stream int            // the index in args of the func(T), -1 for none
 	item   reflect.Type   // T
+	feed   int            // the index in args of the <-chan T, -1 for none
+	fed    reflect.Type   // T
+	sent   int            // the arguments the caller sends with the call
 	nres   int            // results before the error
 }
 
@@ -151,14 +158,22 @@ func (s *Server) Register(name string, rcvr any) {
 		if _, ok := s.methods[full]; ok {
 			panic("rpc: " + full + " registered twice")
 		}
-		md := method{fn: v.Method(i), stream: -1, nres: mt.NumOut() - 1}
+		md := method{fn: v.Method(i), stream: -1, feed: -1, nres: mt.NumOut() - 1}
 		for j := 2; j < mt.NumIn(); j++ {
 			in := mt.In(j)
-			if in.Kind() == reflect.Func {
+			switch in.Kind() {
+			case reflect.Func:
 				if md.stream >= 0 || in.NumIn() != 1 || in.NumOut() != 0 {
 					panic("rpc: " + full + " may take one func(T) to stream to")
 				}
 				md.stream, md.item = len(md.args), in.In(0)
+			case reflect.Chan:
+				if md.feed >= 0 || in.ChanDir() != reflect.RecvDir {
+					panic("rpc: " + full + " may take one <-chan T to be sent values by")
+				}
+				md.feed, md.fed = len(md.args), in.Elem()
+			default:
+				md.sent++
 			}
 			md.args = append(md.args, in)
 		}
@@ -228,8 +243,8 @@ func (s *Server) serve(serving context.Context, sess *yamux.Session, st *yamux.S
 		refuse("no method " + c.Method)
 		return
 	}
-	if want := len(md.args) - min(md.stream+1, 1); c.Args != want {
-		refuse(fmt.Sprintf("%s takes %d arguments, not %d", c.Method, want, c.Args))
+	if c.Args != md.sent {
+		refuse(fmt.Sprintf("%s takes %d arguments, not %d", c.Method, md.sent, c.Args))
 		return
 	}
 	ctx, cancel := context.WithCancel(serving)
@@ -244,7 +259,13 @@ func (s *Server) serve(serving context.Context, sess *yamux.Session, st *yamux.S
 		failed   error
 		returned bool
 	)
+	var fed reflect.Value // the channel the method is sent values by
 	for i, t := range md.args {
+		if i == md.feed {
+			fed = reflect.MakeChan(reflect.ChanOf(reflect.BothDir, md.fed), 0)
+			in = append(in, fed.Convert(t))
+			continue
+		}
 		if i == md.stream {
 			in = append(in, reflect.MakeFunc(t, func(item []reflect.Value) []reflect.Value {
 				mu.Lock()
@@ -266,13 +287,28 @@ func (s *Server) serve(serving context.Context, sess *yamux.Session, st *yamux.S
 		}
 		in = append(in, v)
 	}
-	// The caller sends nothing after the arguments: the stream closing, or
-	// anything else on it, is the caller giving up. Nobody takes what the
-	// method still writes then, which the deadline fails rather than
-	// leave waiting for room in the stream.
+	// After the arguments the caller sends what the method is fed, if
+	// anything: the stream closing, or anything else on it, is the caller
+	// giving up. Nobody takes what the method still writes then, which
+	// the deadline fails rather than leave waiting for room in the
+	// stream.
 	go func() {
-		var b struct{}
-		_ = dec.Decode(&b)
+		for fed.IsValid() {
+			v := reflect.New(md.fed).Elem()
+			if decodeValue(dec, v) != nil {
+				break
+			}
+			if i, _, _ := reflect.Select([]reflect.SelectCase{
+				{Dir: reflect.SelectSend, Chan: fed, Send: v},
+				{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())},
+			}); i == 1 {
+				return // the method returned, or the server stops
+			}
+		}
+		if !fed.IsValid() {
+			var b struct{}
+			_ = dec.Decode(&b)
+		}
 		cancel()
 		_ = st.SetWriteDeadline(time.Now())
 	}()
@@ -341,6 +377,13 @@ func (c *Client) Call(ctx context.Context, method string, args []any, results ..
 // place of the method's, with each value the method streams, in order, on
 // the calling goroutine, until ctx ends.
 func (c *Client) Stream(ctx context.Context, method string, args []any, emit any, results ...any) error {
+	return c.Pipe(ctx, method, args, nil, emit, results...)
+}
+
+// Pipe calls method as Stream does, and sends it the values feed gives,
+// a channel of the T of the method's <-chan T, in order, for as long as
+// the call runs. A value taken from feed as the call ends may be lost.
+func (c *Client) Pipe(ctx context.Context, method string, args []any, feed, emit any, results ...any) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -358,12 +401,13 @@ func (c *Client) Stream(ctx context.Context, method string, args []any, emit any
 	// nothing more for too long, is of no use to the others: it closes,
 	// for all to see it gone the same.
 	fail := func(err error) error {
+		lost := l.err.Load()
 		switch {
 		case ctx.Err() != nil:
 			return ctx.Err()
-		case l.err != nil:
+		case lost != nil:
 			c.sess.Close()
-			return fmt.Errorf("%w: %w", ErrLost, l.err)
+			return fmt.Errorf("%w: %w", ErrLost, *lost)
 		}
 		return fmt.Errorf("rpc: %s: %w", method, err)
 	}
@@ -390,6 +434,29 @@ func (c *Client) Stream(ctx context.Context, method string, args []any, emit any
 	}
 	if err := w.Flush(); err != nil {
 		return fail(err)
+	}
+	if feed != nil {
+		// What is fed goes after the arguments, by the encoder that sent
+		// them, which nothing else uses from here on. A value that can't
+		// be sent ends the call: closing the stream ends the method.
+		done := make(chan struct{})
+		defer close(done)
+		go func() {
+			cases := []reflect.SelectCase{
+				{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(feed)},
+				{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(done)},
+			}
+			for {
+				i, v, ok := reflect.Select(cases)
+				if i == 1 || !ok {
+					return
+				}
+				if encodeValue(enc, v) != nil || w.Flush() != nil {
+					st.Close()
+					return
+				}
+			}
+		}()
 	}
 
 	dec := gob.NewDecoder(l)

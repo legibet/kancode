@@ -37,8 +37,8 @@ linters:
             - "**/cmd/kancode-server/**"
             - "**/internal/{local,remote}/**"
           deny:
-            - pkg: "github.com/egoist/mygo/"
-              desc: "kancode-server runs without a UI: only MyGo's root package (file watching, terminals)"
+            - pkg: "github.com/egoist/mygo/ui"
+              desc: "kancode-server shows nothing: of MyGo only file watching and the terminals whose screens it keeps"
             - pkg: "github.com/legibet/kancode/internal/app"
               desc: "kancode-server holds no editor state"
             - pkg: "github.com/legibet/kancode/internal/document"

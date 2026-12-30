@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/plugins/terminal"
 	"github.com/legibet/kancode/internal/host"
 )
 
@@ -102,7 +103,7 @@ func TestSSH(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
 	defer cancel()
 
-	h := NewHost("test-" + time.Now().Format("150405.000"))
+	h := NewHost("test", time.Now().Format("150405.000"))
 	start := time.Now()
 	conn, err := dialer.Dial(ctx, target)
 	if err != nil {
@@ -148,6 +149,31 @@ func TestSSH(t *testing.T) {
 	}
 	watch("sub/a.txt")
 
+	// A terminal: the user's shell on the machine, whichever it is.
+	rt := h.OpenTerminal(root)
+	screen, err := terminal.New(terminal.Options{Conn: rt, ResizeByConn: true, NoExitMessage: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer screen.Close()
+	rt.Show(screen.Resize)
+	_ = rt.ResizePixels(80, 24, 8, 16)
+	shows := func(text string) {
+		t.Helper()
+		for deadline := time.Now().Add(20 * time.Second); !strings.Contains(screen.Text(), text); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("the terminal shows no %q (%v):\n%s", text, rt.Err(), screen.Text())
+			}
+		}
+	}
+	start = time.Now()
+	_, _ = rt.Write([]byte("cd sub && printf 'term-%d\\n' 42\n"))
+	shows("term-42")
+	t.Logf("a terminal's first output after %v", time.Since(start).Round(time.Millisecond))
+	if dir, err := rt.Dir(ctx); err != nil || (dir != "" && dir != h.Paths().Join(root, "sub")) {
+		t.Errorf("the shell is in %q, %v", dir, err)
+	}
+
 	// The connection lost and made again: the server is installed now,
 	// and still runs.
 	h.Detach()
@@ -168,6 +194,11 @@ func TestSSH(t *testing.T) {
 		t.Fatal(err)
 	}
 	watch("b.txt", "sub/a.txt")
+	_, _ = rt.Write([]byte("printf 'again-%d\\n' 7\n"))
+	shows("again-7")
+	if n := strings.Count(screen.Text(), "term-42"); n != 1 {
+		t.Errorf("the terminal shows what it had %d times after connecting again:\n%s", n, screen.Text())
+	}
 	if f, err := h.ReadFile(ctx, file, host.Hash{}); err != nil || string(f.Data) != "one\n" {
 		t.Errorf("ReadFile: %q, %v", f.Data, err)
 	}

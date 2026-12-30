@@ -187,7 +187,7 @@ func TestOneRoundTripPerCall(t *testing.T) {
 	bubble(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		srv, h := NewServer(&stubHost{}), NewHost("test")
+		srv, h := NewServer(&stubHost{}), NewHost("test", "run")
 		start := time.Now()
 		l, _ := attach(t, ctx, srv, h, delay)
 		defer l.cut()
@@ -227,7 +227,7 @@ func TestLostConnection(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stub := &stubHost{stat: make(chan struct{}), statEnd: make(chan error, 1)}
-		srv, h := NewServer(stub), NewHost("test")
+		srv, h := NewServer(stub), NewHost("test", "run")
 		l, lost := attach(t, ctx, srv, h, delay)
 		defer l.cut()
 
@@ -264,7 +264,7 @@ func TestWriteWithLostAnswer(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stub := &stubHost{}
-		srv, h := NewServer(stub), NewHost("test")
+		srv, h := NewServer(stub), NewHost("test", "run")
 		l, _ := attach(t, ctx, srv, h, delay)
 		defer l.cut()
 		l.mute.Store(true)
@@ -306,7 +306,7 @@ func TestServerKeepsWhatAClientLeft(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			stub := &stubHost{}
-			srv, h := NewServer(stub), NewHost("test")
+			srv, h := NewServer(stub), NewHost("test", "run")
 			var empty atomic.Bool
 			srv.Empty = func() { empty.Store(true) }
 
@@ -334,7 +334,7 @@ func TestServerKeepsWhatAClientLeft(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			stub := &stubHost{}
-			srv, h := NewServer(stub), NewHost("test")
+			srv, h := NewServer(stub), NewHost("test", "run")
 			var empty atomic.Bool
 			srv.Empty = func() { empty.Store(true) }
 
@@ -363,7 +363,7 @@ func TestWorktreeAcrossConnections(t *testing.T) {
 	}
 	srv := NewServer(local.New())
 	t.Cleanup(srv.Close)
-	h := NewHost("test")
+	h := NewHost("test", "run")
 	wt := h.Worktree(root, nil)
 	// watch watches until the list is want, or the connection ends.
 	watch := func(want ...string) error {
@@ -411,7 +411,7 @@ func TestWriteOfAnEndedConnectionIsNotMade(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		stub := &stubHost{reading: make(chan struct{})}
-		srv, h := NewServer(stub), NewHost("test")
+		srv, h := NewServer(stub), NewHost("test", "run")
 		l, _ := attach(t, ctx, srv, h, delay)
 		defer l.cut()
 

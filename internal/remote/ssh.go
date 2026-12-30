@@ -94,9 +94,10 @@ type Dialer struct {
 
 // The script ssh runs on the machine: it starts the server's attach when
 // the server is installed, and installs it first when not, from what
-// follows on its input: a line with the size of the gzipped program,
-// then the program. Each step says a line starting with @kancode, past
-// whatever the user's shell startup files print.
+// follows on its input: a line with the size of its archive, then the
+// archive, whose files go into place with the server last, which is
+// what says it is installed. Each step says a line starting with
+// @kancode, past whatever the user's shell startup files print.
 //
 // The user's login shell runs it, whichever it is: one line within single
 // quotes, which no shell reads into, and so without single quotes,
@@ -105,9 +106,10 @@ const bootstrap = `d="$HOME/.kancode/server/%s"; s="$d/kancode-server"; ` +
 	`if [ -x "$s" ]; then echo; echo "@kancode ready"; exec "$s" attach; fi; ` +
 	`libc=; ls /lib/ld-musl-* >/dev/null 2>&1 && libc=musl; ` +
 	`echo; echo "@kancode need $(uname -s) $(uname -m) $libc"; ` +
-	`read -r n || exit 1; umask 077; mkdir -p "$d" || exit 1; t="$d/.upload.$$"; ` +
-	`if head -c "$n" | gzip -d >"$t" && chmod 700 "$t" && mv -f "$t" "$s"; then echo "@kancode ready"; exec "$s" attach; fi; ` +
-	`rm -f "$t"; echo "@kancode failed"; exit 1`
+	`read -r n || exit 1; umask 077; t="$d/.upload.$$"; mkdir -p "$t" || exit 1; ` +
+	`if head -c "$n" | tar -xzf - -C "$t" && mv -f "$t"/lib* "$d"/ && mv -f "$t/kancode-server" "$s"; then ` +
+	`rmdir "$t"; echo "@kancode ready"; exec "$s" attach; fi; ` +
+	`rm -rf "$t"; echo "@kancode failed"; exit 1`
 
 // Dial connects to the server on the machine t names and returns the
 // connection, for Host.Attach. It takes as long as the user does to

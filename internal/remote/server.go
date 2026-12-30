@@ -19,8 +19,9 @@ type Server struct {
 	host host.Host
 	// Keep is how long the server keeps what a client left, once its
 	// connection is gone without a goodbye: time for a laptop to wake,
-	// or a network to come back.
-	Keep time.Duration
+	// or a network to come back. KeepBusy is how long when a program
+	// runs in a terminal of the client's: until the next day's work.
+	Keep, KeepBusy time.Duration
 	// Empty, if set, is called each time the server is left with no
 	// connection and nothing kept for any client: nothing it is running
 	// for.
@@ -37,6 +38,7 @@ type Server struct {
 // one before, whose calls then change nothing more.
 type client struct {
 	host host.Host
+	run  string // the run of the client it is kept for
 	// conn counts the client's connections, and end ends the one it has,
 	// nil for none. expiry, set while it has none, lets go of what is
 	// kept for it. All three are under the server's lock.
@@ -48,6 +50,10 @@ type client struct {
 	gone      bool // let go of: it keeps nothing more
 	worktrees map[uint64]*worktreeEntry
 	closed    map[uint64]bool // the worktrees the client closed
+	// terminals are the client's terminals by the numbers it gave them,
+	// and closedTerminals the numbers of those it closed.
+	terminals       map[uint64]*termSession
+	closedTerminals map[uint64]bool
 }
 
 // worktreeEntry is a worktree a client scans, and its watch.
@@ -61,7 +67,7 @@ type worktreeEntry struct {
 
 // NewServer returns a server of the machine h, this one.
 func NewServer(h host.Host) *Server {
-	return &Server{host: h, Keep: 30 * time.Minute, clients: map[string]*client{}}
+	return &Server{host: h, Keep: 30 * time.Minute, KeepBusy: 24 * time.Hour, clients: map[string]*client{}}
 }
 
 // Serve greets the client on conn and serves its calls until conn closes
@@ -95,30 +101,51 @@ func (s *Server) Serve(ctx context.Context, conn io.ReadWriteCloser) error {
 	}
 	// The client's connection before, if it still has one, ends before
 	// this one is welcomed: nothing it asked for is done after what this
-	// one asks.
+	// one asks. What was kept for another run of the client goes: that
+	// run is over, as after a crash, and this one knows nothing of it.
 	s.mu.Lock()
 	c := s.clients[h.Client]
+	var left *client
+	if c != nil && c.run != h.Run {
+		left, c = c, nil
+	}
 	if c == nil {
-		c = &client{host: s.host, worktrees: map[uint64]*worktreeEntry{}, closed: map[uint64]bool{}}
+		c = &client{
+			host: s.host, run: h.Run,
+			worktrees: map[uint64]*worktreeEntry{}, closed: map[uint64]bool{},
+			terminals: map[uint64]*termSession{}, closedTerminals: map[uint64]bool{},
+		}
 		s.clients[h.Client] = c
 	}
-	if c.end != nil {
-		c.end()
-	}
-	if c.expiry != nil {
-		c.expiry.Stop()
-		c.expiry = nil
+	for _, c := range []*client{left, c} {
+		if c == nil {
+			continue
+		}
+		if c.end != nil {
+			c.end()
+		}
+		if c.expiry != nil {
+			c.expiry.Stop()
+			c.expiry = nil
+		}
 	}
 	c.conn++
 	mine := c.conn
 	c.end = cancel
 	s.mu.Unlock()
+	if left != nil {
+		left.close()
+	}
 	defer func() {
+		keep := s.Keep
+		if c.busy() {
+			keep = s.KeepBusy
+		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		if c.conn == mine && s.clients[h.Client] == c {
 			c.end = nil
-			c.expiry = time.AfterFunc(s.Keep, func() { s.expire(h.Client, c, mine) })
+			c.expiry = time.AfterFunc(keep, func() { s.expire(h.Client, c, mine) })
 		}
 	}()
 	if err := sendLine(conn, welcome{}); err != nil {
@@ -130,6 +157,7 @@ func (s *Server) Serve(ctx context.Context, conn io.ReadWriteCloser) error {
 	srv.Register("Host", hostService{s.host, &s.files})
 	srv.Register("Git", gitService{})
 	srv.Register("Worktree", worktreeService{c})
+	srv.Register("Terminal", terminalService{c})
 	srv.Register("Client", clientService{s, h.Client, c, mine})
 	return srv.Serve(ctx, conn)
 }
@@ -161,11 +189,14 @@ func (s *Server) checkEmpty() {
 // close lets go of what is kept for the client, for good.
 func (c *client) close() {
 	c.mu.Lock()
-	worktrees := c.worktrees
-	c.worktrees, c.gone = nil, true
+	worktrees, terminals := c.worktrees, c.terminals
+	c.worktrees, c.terminals, c.gone = nil, nil, true
 	c.mu.Unlock()
 	for _, e := range worktrees {
 		e.wt.Close()
+	}
+	for _, t := range terminals {
+		t.close()
 	}
 }
 

@@ -1,6 +1,8 @@
 package remote
 
 import (
+	"errors"
+	"os"
 	"os/exec"
 	"syscall"
 
@@ -12,3 +14,8 @@ import (
 func hideWindow(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
 }
+
+// killGroup is for a server's terminals, which Windows has none of.
+func killGroup(int) {}
+
+func setWinsize(*os.File, TermSize) error { return errors.ErrUnsupported }

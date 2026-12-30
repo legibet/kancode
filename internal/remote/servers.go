@@ -16,8 +16,9 @@ import (
 )
 
 // servers.json says which release this build is and the SHA-256 of the
-// gzipped server it installs on each platform. The release workflow
-// writes it; from source it is empty.
+// archive it installs on each platform: the server and the terminal
+// library it loads. The release workflow writes it
+// (scripts/build-server); from source it is empty.
 //
 //go:embed servers.json
 var serversJSON []byte
@@ -38,15 +39,15 @@ func init() {
 
 const releases = "https://github.com/legibet/kancode/releases/download/"
 
-// Servers are the server programs this build of KanCode installs on
-// machines: a release downloads the one a machine needs, once, and keeps
-// it in Cache; a build from source takes them from Dir, where
-// scripts/build-server.sh puts them.
+// Servers are the servers this build of KanCode installs on machines,
+// one archive for each platform: a release downloads the one a machine
+// needs, once, and keeps it in Cache; a build from source takes them
+// from Dir, where scripts/build-server puts them.
 type Servers struct {
 	Dir, Cache string
 }
 
-func (s Servers) file(p Platform) string { return "kancode-server-" + p.String() + ".gz" }
+func (s Servers) file(p Platform) string { return "kancode-server-" + p.String() + ".tar.gz" }
 
 // Install names the directory of the servers on a machine: the release,
 // or for a build from source the programs themselves, so that a machine
@@ -55,9 +56,9 @@ func (s Servers) Install() (string, error) {
 	if released.Build != "" {
 		return released.Build, nil
 	}
-	files, _ := filepath.Glob(filepath.Join(s.Dir, "kancode-server-*.gz"))
+	files, _ := filepath.Glob(filepath.Join(s.Dir, "kancode-server-*.tar.gz"))
 	if s.Dir == "" || len(files) == 0 {
-		return "", errors.New("a KanCode built from source installs the servers in $KANCODE_SERVER_DIR, which scripts/build-server.sh builds")
+		return "", errors.New("a KanCode built from source installs the servers in $KANCODE_SERVER_DIR, which go run ./scripts/build-server builds")
 	}
 	slices.Sort(files)
 	all := sha256.New()
@@ -84,7 +85,7 @@ func sumOf(path string) ([]byte, error) {
 	return h.Sum(nil), nil
 }
 
-// Open opens the gzipped server for p and tells its size, downloading it
+// Open opens the server's archive for p and tells its size, downloading it
 // first when it has to, of which progress is told from 0 to 1.
 func (s Servers) Open(ctx context.Context, p Platform, progress func(float64)) (io.ReadCloser, int64, error) {
 	path := filepath.Join(s.Dir, s.file(p))
