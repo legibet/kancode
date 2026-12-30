@@ -171,12 +171,59 @@ func TestFailedReadKeepsListing(t *testing.T) {
 		t.Errorf("a folder gone lists %d entries, its parent read again: %v", len(pkg.kids.Peek()), tree.root.loading)
 	}
 
-	// Never read, it shows empty: the rows below it have their places.
+	// Never read, it has the row saying why: the rows below it have their
+	// places after that.
 	list(tree, tree.root, host.DirEntry{Name: "denied", Dir: true}, host.DirEntry{Name: "main.go"})
 	tree.open.Add("denied")
 	tree.dirs["denied"] = tree.root.child("denied")
 	tree.listed(tree.root.child("denied"), nil, fs.ErrPermission)
-	if row := tree.rowOf("main.go"); row != 1 {
-		t.Errorf("main.go is at row %d, want 1", row)
+	if row := tree.rowOf("main.go"); row != 2 {
+		t.Errorf("main.go is at row %d, want 2", row)
+	}
+}
+
+// A folder that could not be read says why in a row of its own, not as
+// an empty folder would look; read, it lists its files and the row is
+// gone. The row is no file's: none is chosen by it.
+func TestUnreadFolderSaysWhy(t *testing.T) {
+	sess := testSession(t)
+	tree := sess.tree
+	list(tree, tree.root, host.DirEntry{Name: "pkg", Dir: true}, host.DirEntry{Name: "main.go"})
+	pkg := tree.root.child("pkg")
+	tree.open.Add("pkg")
+	tree.dirs["pkg"] = pkg
+
+	tt := ui.NewTester(func() {
+		ui.Column().Style(s.Width(260), s.Height(240)).Children(sess.fileTreeList)
+	}, 260, 240)
+	defer tt.Close()
+	rows := func() string {
+		var out []string
+		for _, n := range tree.rows(pkg) {
+			out = append(out, n.name)
+		}
+		return strings.Join(out, " | ")
+	}
+
+	tree.listed(pkg, nil, fs.ErrPermission)
+	tt.Advance(20 * time.Millisecond)
+	if got := rows(); got != "permission denied" {
+		t.Fatalf("the folder lists %q, want why it could not be read", got)
+	}
+	if err := tt.Click("permission denied"); err != nil {
+		t.Fatal(err)
+	}
+	if n := tree.chosen(); n != nil {
+		t.Fatalf("the note's row chose %q", n.rel)
+	}
+
+	list(tree, pkg, host.DirEntry{Name: "a.go"})
+	tt.Advance(20 * time.Millisecond)
+	if got := rows(); got != "a.go" {
+		t.Fatalf("read, the folder lists %q", got)
+	}
+
+	if u := tt.Untracked(); len(u) > 0 {
+		t.Errorf("untracked signal reads: %+v", u)
 	}
 }

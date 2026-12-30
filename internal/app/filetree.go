@@ -24,8 +24,10 @@ type fileNode struct {
 
 	parent *fileNode
 	edit   *treeEdit // the row of a name being typed, not a file's
+	note   bool      // the row saying, as its name, why its folder lists nothing; not a file's
 
 	kids    *ui.Signal[[]*fileNode] // directories only
+	unread  *fileNode               // its note row, while it lists nothing because it could not be read
 	loaded  bool
 	loading bool
 	again   bool // load again once the load running ends
@@ -43,7 +45,7 @@ type fileTree struct {
 	scrollTo *ui.Signal[string] // the row to scroll to once the tree has it, "" for none
 	el       ui.Element         // the tree's element, while shown
 
-	unread *ui.Signal[string]    // why the worktree's folder shows nothing, when it could not be read
+	unread *ui.Signal[string]    // why the worktree's folder lists nothing, when it could not be read
 	edit   *ui.Signal[*treeEdit] // the name being typed, if one is
 	dropOn *ui.Signal[*fileNode] // the folder a row dragged would go in
 }
@@ -100,7 +102,18 @@ func (t *fileTree) children(n *fileNode) []*fileNode {
 		t.load(n)
 		t.readOpen()
 	}
-	return t.withEdit(n, n.kids.Get())
+	return t.rows(n)
+}
+
+// rows returns the rows under n: its entries, or the note of a folder
+// that could not be read, and those of a name being typed in it. A
+// binding reading it follows them.
+func (t *fileTree) rows(n *fileNode) []*fileNode {
+	kids := n.kids.Get()
+	if n.unread != nil && len(kids) == 0 {
+		kids = []*fileNode{n.unread}
+	}
+	return t.withEdit(n, kids)
 }
 
 // load reads a directory's entries off the main thread and merges them
@@ -122,7 +135,9 @@ func (t *fileTree) load(n *fileNode) {
 }
 
 // listed takes in what a load of n read. A read that failed keeps what n
-// listed, as while its machine can't be reached, unless n is gone.
+// listed, as while its machine can't be reached, unless n is gone. With
+// nothing listed, the tree says why: the Explorer of the worktree's
+// folder (unreadNote), a row under any other.
 func (t *fileTree) listed(n *fileNode, entries []host.DirEntry, err error) {
 	n.loading = false
 	if t.dirs[n.rel] != n {
@@ -133,15 +148,23 @@ func (t *fileTree) listed(n *fileNode, entries []host.DirEntry, err error) {
 	if err == nil || gone {
 		kids = t.merge(n, entries)
 	}
+	why := ""
+	if err != nil && !gone && len(kids) == 0 {
+		why = t.sess.machine.why(err)
+		if errors.Is(err, fs.ErrPermission) {
+			why = "permission denied" // without the folder's path, which would fill a row
+		}
+	}
+	switch {
+	case n == t.root:
+		t.unread.Set(why)
+	case why == "":
+		n.unread = nil
+	case n.unread == nil || n.unread.name != why:
+		n.unread = &fileNode{rel: n.rel + "/\x00" + why, name: why, note: true, parent: n}
+	}
 	n.loaded = true
 	n.kids.Set(kids)
-	if n == t.root {
-		why := ""
-		if err != nil && !gone && len(kids) == 0 {
-			why = t.sess.machine.why(err)
-		}
-		t.unread.Set(why)
-	}
 	if n.again {
 		n.again = false
 		t.load(n)
@@ -252,7 +275,7 @@ func (t *fileTree) rowOf(rel string) int {
 	// folder not read yet.
 	var find func(dir *fileNode) bool
 	find = func(dir *fileNode) bool {
-		kids := t.withEdit(dir, dir.kids.Get())
+		kids := t.rows(dir)
 		if !dir.loaded {
 			row = -1
 			return true
@@ -374,11 +397,20 @@ func (sess *Session) fileTreeList() {
 		func(n *fileNode) string { return n.rel },
 		t.children,
 		func(n *fileNode, r ui.TreeRow) {
-			// A row with a name being typed in, or with what is wrong with it,
-			// is no row to click: it shows no hover.
+			// A row with a name being typed in, with what is wrong with it, or
+			// with why a folder lists nothing is no row to click: it shows no
+			// hover.
 			if n.edit != nil {
 				r.Element().Style(s.Hover())
 				t.editRow(n)
+				return
+			}
+			if n.note {
+				r.Element().Style(s.Hover()).Tooltip("Can't list the folder: " + n.name)
+				ui.Row().Style(treeRow).Children(func() {
+					ui.Icon(icAlert).Style(treeIcon)
+					ui.Text(n.name).Style(small, muted, ellipsis)
+				})
 				return
 			}
 			renaming := func() bool { e := t.edit.Get(); return e != nil && e.node == n }
@@ -436,7 +468,7 @@ func (sess *Session) fileTreeList() {
 		Select(t.selected).Expanded(t.open).
 		RowLabel(func(n *fileNode) string { return n.name }).
 		OnActivate(func(n *fileNode) {
-			if !n.dir {
+			if !n.dir && !n.note {
 				sess.openFile(sess.abs(n.rel), openOptions{focus: true})
 			}
 		})
