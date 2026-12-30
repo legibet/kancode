@@ -57,17 +57,57 @@ const (
 	termKill = 3 * time.Second
 )
 
+// endings counts the terminals closed whose programs have not ended
+// yet, for the server to wait for before it leaves. Unlike a
+// sync.WaitGroup, it may be added to while it is waited for: a terminal
+// may close as the server does.
+type endings struct {
+	mu   sync.Mutex
+	n    int
+	none sync.Cond // on mu: n is 0
+}
+
+func newEndings() *endings {
+	e := &endings{}
+	e.none.L = &e.mu
+	return e
+}
+
+// run runs f, which sees a closed terminal's programs to their end.
+func (e *endings) run(f func()) {
+	e.mu.Lock()
+	e.n++
+	e.mu.Unlock()
+	go func() {
+		f()
+		e.mu.Lock()
+		if e.n--; e.n == 0 {
+			e.none.Broadcast()
+		}
+		e.mu.Unlock()
+	}()
+}
+
+// wait returns once nothing runs.
+func (e *endings) wait() {
+	e.mu.Lock()
+	for e.n > 0 {
+		e.none.Wait()
+	}
+	e.mu.Unlock()
+}
+
 // termSession is a terminal the server keeps, and the program in it.
 type termSession struct {
 	term   *terminal.Terminal
 	mirror *terminal.Mirror
 	cmd    *exec.Cmd
-	pty    *os.File        // the terminal's other end
-	ending *sync.WaitGroup // counts the session from its closing until its program ended
-	wake   chan struct{}   // there may be something to send
-	typed  chan struct{}   // a key was typed
-	done   chan struct{}   // closed with the session
-	reaped chan struct{}   // closed once the program ended and was waited for
+	pty    *os.File      // the terminal's other end
+	ending *endings      // the server's, which the session is counted in from its closing until its programs ended
+	wake   chan struct{} // there may be something to send
+	typed  chan struct{} // a key was typed
+	done   chan struct{} // closed with the session
+	reaped chan struct{} // closed once the program ended and was waited for
 
 	// passed is how many rows may have scrolled by since the last frame,
 	// and chunk how many of them with the output read last, which the
@@ -139,7 +179,7 @@ func (c *ptyConn) ResizePixels(cols, rows, cellWidth, cellHeight int) error {
 // startTerminal starts the user's shell in dir, as a login shell, in a
 // terminal of the size and colors a's client shows it with. ending
 // counts the terminals whose programs are still to end.
-func startTerminal(a TermAttach, ending *sync.WaitGroup) (*termSession, error) {
+func startTerminal(a TermAttach, ending *endings) (*termSession, error) {
 	if err := terminal.Load(); err != nil {
 		return nil, err
 	}
@@ -500,7 +540,7 @@ func (t *termSession) close() {
 	running := foreground(t.pty)
 	t.mirror.Close()
 	t.term.Close()
-	t.ending.Go(func() {
+	t.ending.run(func() {
 		select {
 		case <-t.reaped:
 		case <-time.After(termKill):

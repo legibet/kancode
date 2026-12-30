@@ -1238,7 +1238,7 @@ func (sess *Session) conflictActions(t *Tab) {
 	d := t.diff
 	done := func(err error) {
 		if err != nil {
-			sess.win.showError("Can't save "+sess.machine.paths.Base(d.spec.path), err)
+			sess.win.saveError(sess.machine.paths.Base(d.spec.path), err)
 			return
 		}
 		sess.win.app.wrote(d.doc)

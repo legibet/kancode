@@ -32,7 +32,7 @@ type Server struct {
 	clients map[string]*client
 	conns   int // connections under way, greeted or not
 	files   keyed
-	ending  sync.WaitGroup // the terminals closed whose programs still run
+	ending  *endings // the terminals closed whose programs still run
 }
 
 // client is what the server keeps for a client, between its connections
@@ -59,7 +59,7 @@ type client struct {
 	// server's count of the terminals closed whose programs still run.
 	terminals       map[uint64]*termSession
 	closedTerminals map[uint64]bool
-	ending          *sync.WaitGroup
+	ending          *endings
 }
 
 // worktreeEntry is a worktree a client scans, and its watch.
@@ -73,7 +73,7 @@ type worktreeEntry struct {
 
 // NewServer returns a server of the machine h, this one.
 func NewServer(h host.Host) *Server {
-	return &Server{host: h, Keep: 30 * time.Minute, KeepBusy: 24 * time.Hour, clients: map[string]*client{}}
+	return &Server{host: h, Keep: 30 * time.Minute, KeepBusy: 24 * time.Hour, clients: map[string]*client{}, ending: newEndings()}
 }
 
 // Serve greets the client on conn and serves its calls until conn closes
@@ -119,7 +119,7 @@ func (s *Server) Serve(ctx context.Context, conn io.ReadWriteCloser) error {
 		c = &client{
 			host: s.host, session: h.Session,
 			worktrees: map[uint64]*worktreeEntry{}, closed: map[uint64]bool{},
-			terminals: map[uint64]*termSession{}, closedTerminals: map[uint64]bool{}, ending: &s.ending,
+			terminals: map[uint64]*termSession{}, closedTerminals: map[uint64]bool{}, ending: s.ending,
 		}
 		s.clients[h.Client] = c
 	}
@@ -217,7 +217,7 @@ func (s *Server) Close() {
 	for _, c := range clients {
 		c.close()
 	}
-	s.ending.Wait()
+	s.ending.wait()
 }
 
 // clientService is what a client asks of the server about itself, over

@@ -257,13 +257,13 @@ func (m *machine) cameOnline() {
 	m.docs.CheckAll()
 }
 
-// title names the machine in a window: the host, without the user and
-// port ssh is given.
+// title names the machine in a window, as the user named it: the same
+// host under another user or port is another machine.
 func (m *machine) title() string {
 	if m.link == nil {
 		return ""
 	}
-	return m.link.target.Host
+	return m.link.target.String()
 }
 
 // key returns what the state knows a project of the machine by: its
