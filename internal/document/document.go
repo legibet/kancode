@@ -132,7 +132,6 @@ type Document struct {
 	dirty   *ui.Signal[bool]
 	deleted *ui.Signal[bool]
 	removed *ui.Signal[bool]
-	saving  *ui.Signal[bool]
 	version *ui.Signal[uint64]
 
 	// base is what the file on disk was when last read or written.
@@ -153,7 +152,6 @@ type Document struct {
 	busy        bool
 	queue       []func(next func())
 	checkQueued bool
-	saves       int // saves waiting or running
 
 	// disk is the file's content for the left side of a conflict's diff,
 	// kept while diskRefs holds it; diskHash is the hash of the bytes it
@@ -281,7 +279,6 @@ func (r *Registry) add(key, name string, buf *editor.Buffer, f Format, base base
 		dirty:   ui.NewSignal(false),
 		deleted: ui.NewSignal(name == "" && !base.exists),
 		removed: ui.NewSignal(false),
-		saving:  ui.NewSignal(false),
 		version: ui.NewSignal(buf.Version()),
 	}
 	buf.SetLanguage(r.languageOf(key, buf))
@@ -471,9 +468,6 @@ func (d *Document) Deleted() ui.Reader[bool] { return d.deleted }
 
 // Removed returns whether the file's worktree was removed (MarkRemoved).
 func (d *Document) Removed() ui.Reader[bool] { return d.removed }
-
-// Saving returns whether a save is waiting or writing.
-func (d *Document) Saving() ui.Reader[bool] { return d.saving }
 
 // Retain notes another holder of the document, as a tab or a diff side.
 func (d *Document) Retain() { d.refs++ }
