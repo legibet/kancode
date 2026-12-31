@@ -131,7 +131,6 @@ type method struct {
 	fn     reflect.Value
 	args   []reflect.Type // after the context; the stream's and the feed's among them
 	stream int            // the index in args of the func(T), -1 for none
-	item   reflect.Type   // T
 	feed   int            // the index in args of the <-chan T, -1 for none
 	fed    reflect.Type   // T
 	sent   int            // the arguments the caller sends with the call
@@ -169,7 +168,7 @@ func (s *Server) Register(name string, rcvr any) {
 				if md.stream >= 0 || in.NumIn() != 1 || in.NumOut() != 0 {
 					panic("rpc: " + full + " may take one func(T) to stream to")
 				}
-				md.stream, md.item = len(md.args), in.In(0)
+				md.stream = len(md.args)
 			case reflect.Chan:
 				if md.feed >= 0 || in.ChanDir() != reflect.RecvDir {
 					panic("rpc: " + full + " may take one <-chan T to be sent values by")
