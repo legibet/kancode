@@ -138,7 +138,7 @@ func (w *Window) openRemoteFolder() {
 	w.fromHome(func(home string) {
 		w.quick.pick(w.pathMode(&pathPick{
 			placeholder: "Open a folder on " + w.machine.title(),
-			accept:      func(path string, _ bool) { w.openRemotePath(path) },
+			accept:      w.openRemotePath,
 		}, home, ""))
 	})
 }
@@ -204,9 +204,8 @@ type pathPick struct {
 	placeholder string
 	// save asks where to save a file rather than what to open.
 	save bool
-	// accept takes the path chosen; exists says a file is there, or a
-	// folder.
-	accept func(path string, exists bool)
+	// accept takes the path chosen.
+	accept func(path string)
 }
 
 // pathMode edits a path of the window's machine in the quick input,
@@ -318,7 +317,7 @@ func (p *pathPick) rows(m *machine, at typedPath, entries []host.DirEntry) (item
 	switch {
 	case !p.save:
 		items = append(items, quickItem{key: "\x00open", label: "Open " + m.abbreviateHome(at.dir), icon: icFolderOpen,
-			accept: func() { p.accept(at.dir, true) }})
+			accept: func() { p.accept(at.dir) }})
 		switch {
 		case at.name == "":
 		case len(found) == 0:
@@ -335,7 +334,7 @@ func (p *pathPick) rows(m *machine, at typedPath, entries []host.DirEntry) (item
 	default:
 		path := m.paths.Join(at.dir, at.name)
 		it := quickItem{key: "\x00save", label: "Save as " + m.abbreviateHome(path), icon: icFile,
-			accept: func() { p.accept(path, exact >= 0) }}
+			accept: func() { p.accept(path) }}
 		if exact >= 0 {
 			it.detail = "Replaces the file there"
 		}
@@ -356,7 +355,7 @@ func (p *pathPick) rows(m *machine, at typedPath, entries []host.DirEntry) (item
 		} else {
 			path := m.paths.Join(at.dir, e.Name)
 			it.icon = fileIcon(e.Name)
-			it.accept = func() { p.accept(path, true) }
+			it.accept = func() { p.accept(path) }
 		}
 		items = append(items, it)
 	}
@@ -397,7 +396,7 @@ func (w *Window) pickSavePath(dir, name string, chosen func(path string)) {
 	w.quick.pick(w.pathMode(&pathPick{
 		placeholder: "Save the file on " + m.title(),
 		save:        true,
-		accept:      func(path string, _ bool) { chosen(path) },
+		accept:      chosen,
 	}, dir, name))
 }
 
