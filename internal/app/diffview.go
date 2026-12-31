@@ -670,7 +670,7 @@ func (sess *Session) newImage(d *diffTab, name string, cur *git.Content, file ho
 	case !file.Regular:
 		return nil
 	}
-	img := preview.ImageFile(sess.ctx, sess.machine, file)
+	img := preview.ImageFile(sess.ctx, sess.machine.id, sess.machine, file)
 	return &img
 }
 

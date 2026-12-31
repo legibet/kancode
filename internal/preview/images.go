@@ -13,7 +13,6 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo/ui"
-	"github.com/legibet/kancode/internal/host"
 	_ "golang.org/x/image/bmp"  // the image viewer shows BMP
 	_ "golang.org/x/image/webp" // and WebP
 )
@@ -102,9 +101,10 @@ type pictureCache struct {
 // pictureKey names a decoded image: the content decoded, and the longest
 // side its bitmap may have.
 type pictureKey struct {
-	// files is the machine of a file, as two may have files of the same
-	// path, size and time; nil for content its key alone names.
-	files host.Files
+	// scope identifies the machine of a file, as two may have files of
+	// the same path, size and time; "" for this computer or content its
+	// key alone names.
+	scope string
 	key   string
 	side  int
 }
@@ -163,7 +163,7 @@ func (c *pictureCache) put(key pictureKey, pic *picture) {
 // its longer side, reading and decoding it when the cache has none: call
 // it off the main thread.
 func (c *pictureCache) load(im Image, maxSide int) (*picture, error) {
-	key := pictureKey{files: im.files, key: im.Key, side: maxSide}
+	key := pictureKey{scope: im.scope, key: im.Key, side: maxSide}
 	if pic, ok := c.get(key); ok {
 		return pic, nil
 	}

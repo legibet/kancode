@@ -11,12 +11,14 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"weak"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -403,30 +405,52 @@ func TestImageFile(t *testing.T) {
 	path := filepath.Join(tempDir(t), "a.png")
 	os.WriteFile(path, pngBytes(10, 10), 0o644)
 	here, there := &diskFiles{}, &diskFiles{}
-	image := func(files host.Files) Image {
+	image := func(scope string, files host.Files) Image {
 		t.Helper()
 		info, err := files.Stat(t.Context(), path)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return ImageFile(t.Context(), files, info)
+		return ImageFile(t.Context(), scope, files, info)
 	}
 	for range 2 {
-		if p, err := c.load(image(here), 4096); err != nil || p.w != 10 {
+		if p, err := c.load(image("box", here), 4096); err != nil || p.w != 10 {
 			t.Fatalf("picture = %+v, %v", p, err)
 		}
 	}
 	if n := here.reads.Load(); n != 1 {
 		t.Errorf("read an unchanged file %d times", n)
 	}
+	// Reconnecting to the same host scope reuses the cached image without
+	// reading again.
+	reconnected := &diskFiles{}
+	if p, err := c.load(image("box", reconnected), 4096); err != nil || p.w != 10 || reconnected.reads.Load() != 0 {
+		t.Errorf("reconnected read %d times, %+v, %v", reconnected.reads.Load(), p, err)
+	}
 	// Another machine's file is another, the same as its path, size and
 	// time may be.
-	if _, err := c.load(image(there), 4096); err != nil || there.reads.Load() != 1 {
+	if _, err := c.load(image("other", there), 4096); err != nil || there.reads.Load() != 1 {
 		t.Errorf("the other machine's file was read %d times, %v", there.reads.Load(), err)
 	}
-	old := image(here)
+	// A closed host.Files implementation is not retained by the cache.
+	closedRef := func() weak.Pointer[diskFiles] {
+		closed := &diskFiles{}
+		if _, err := c.load(image("closed-host", closed), 4096); err != nil {
+			t.Fatal(err)
+		}
+		return weak.Make(closed)
+	}()
+	for deadline := time.Now().Add(3 * time.Second); closedRef.Value() != nil && time.Now().Before(deadline); {
+		runtime.GC()
+		time.Sleep(5 * time.Millisecond)
+	}
+	if closedRef.Value() != nil {
+		t.Error("pictureCache retained closed host.Files")
+	}
+
+	old := image("box", here)
 	os.WriteFile(path, pngBytes(20, 10), 0o644)
-	if image(here).Key == old.Key {
+	if image("box", here).Key == old.Key {
 		t.Error("a changed file keeps its key")
 	}
 
@@ -435,7 +459,7 @@ func TestImageFile(t *testing.T) {
 		{Path: path, Regular: true, Size: maxFileSize + 1},
 		{Path: filepath.Dir(path), Dir: true},
 	} {
-		if _, err := ImageFile(t.Context(), here, info).Load(); err == nil {
+		if _, err := ImageFile(t.Context(), "box", here, info).Load(); err == nil {
 			t.Errorf("read %+v", info)
 		}
 	}

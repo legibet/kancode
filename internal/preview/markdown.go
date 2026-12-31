@@ -30,6 +30,9 @@ type MarkdownSource struct {
 	// preview follows its changes, a moment after the last (an editor's
 	// State.Version, or the app's own signal of the document's edits).
 	Version func() uint64
+	// Scope identifies the machine Files is on for the image cache; ""
+	// for this computer.
+	Scope string
 	// Files is the machine the document's file is on, where its links and
 	// images are read, and Paths the form of its paths.
 	Files host.Files
@@ -612,7 +615,7 @@ func (pv *preview) imageSource(url string) ui.Reader[ui.ImageSource] {
 		if err != nil {
 			return
 		}
-		pic, err := pictures.load(ImageFile(ctx, pv.src.Files, info), previewImageSide)
+		pic, err := pictures.load(ImageFile(ctx, pv.src.Scope, pv.src.Files, info), previewImageSide)
 		if err != nil {
 			return
 		}

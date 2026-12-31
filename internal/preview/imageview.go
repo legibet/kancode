@@ -25,22 +25,23 @@ type Image struct {
 	Key string
 	// Load reads its bytes, on a goroutine of its own.
 	Load func() ([]byte, error)
-	// files is the machine of a file's image, which its key is of.
-	files host.Files
+	// scope identifies the machine of a file's image, which its key is of.
+	scope string
 }
 
 // ImageFile returns the image in the file info describes, as files, its
-// machine, just told: keyed by its size and modification time, so that
-// the viewer shows the new picture when the app makes it again of a file
-// that changed. Its bytes are read as it is first shown.
-func ImageFile(ctx context.Context, files host.Files, info host.FileInfo) Image {
+// machine (identified by scope, "" for this computer), just told: keyed
+// by its size and modification time, so that the viewer shows the new
+// picture when the app makes it again of a file that changed. Its bytes
+// are read as it is first shown.
+func ImageFile(ctx context.Context, scope string, files host.Files, info host.FileInfo) Image {
 	// Every view of the image waits for one read, which outlasts the view
 	// that asked first.
 	ctx = context.WithoutCancel(ctx)
 	return Image{
 		Name:  info.Path,
 		Key:   fmt.Sprintf("file:%s\x00%d\x00%d", info.Path, info.Size, info.ModTime.UnixNano()),
-		files: files,
+		scope: scope,
 		Load: func() ([]byte, error) {
 			switch {
 			case !info.Regular:
@@ -155,7 +156,7 @@ func loadPicture(img func() *Image) *ui.Async[*shownPicture] {
 		pic, err := pictures.load(*im, viewerSide)
 		return &shownPicture{pic: pic, err: err}, nil
 	}, func(a, b *Image) bool {
-		return a == nil && b == nil || a != nil && b != nil && a.Key == b.Key
+		return a == nil && b == nil || a != nil && b != nil && a.scope == b.scope && a.Key == b.Key
 	})
 }
 

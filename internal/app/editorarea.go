@@ -42,9 +42,10 @@ type Tab struct {
 	view      ui.Element // the text editor or the terminal, while shown
 	wantFocus bool       // give the editor the keyboard as it next shows
 
-	image *ui.Signal[preview.Image] // tabImage: follows the file
-	pdf   *preview.PDF              // tabPDF
-	shell *shell                    // tabTerminal
+	image      *ui.Signal[preview.Image] // tabImage: follows the file
+	pdf        *preview.PDF              // tabPDF
+	pdfRelease func()                    // tabPDF: releases the cached remote PDF file
+	shell      *shell                    // tabTerminal
 
 	// Markdown: a text tab shows its preview in place of the editor while
 	// mdPreview is set; a tabMarkdown follows the caret of the editor of
@@ -133,6 +134,9 @@ func (t *Tab) dispose() {
 	}
 	if t.pdf != nil {
 		t.pdf.Close()
+	}
+	if t.pdfRelease != nil {
+		t.pdfRelease()
 	}
 	if t.shell != nil {
 		t.shell.term.Close()

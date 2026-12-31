@@ -1,7 +1,9 @@
 package app
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -9,6 +11,8 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	s "github.com/egoist/mygo/style"
@@ -81,12 +85,33 @@ func (sess *Session) viewerTab(kind tabKind, path string, asPreview bool) *Tab {
 		// Its web view is made as the tab first shows.
 		var fetch func() (string, error)
 		if m := sess.machine; !m.local {
+			var mu sync.Mutex
+			var release func()
+			var closed bool
+			t.pdfRelease = func() {
+				mu.Lock()
+				closed = true
+				rel := release
+				release = nil
+				mu.Unlock()
+				if rel != nil {
+					rel()
+				}
+			}
 			fetch = func() (string, error) {
-				dir, err := mygo.App.Path(mygo.PathCache)
+				file, rel, err := m.app.pdfs.fetch(sess.ctx, m, path)
 				if err != nil {
 					return "", err
 				}
-				return m.fetchPDF(sess.ctx, path, filepath.Join(dir, "PDFs"))
+				mu.Lock()
+				if closed {
+					mu.Unlock()
+					rel()
+					return "", context.Canceled
+				}
+				release = rel
+				mu.Unlock()
+				return file, nil
 			}
 		}
 		t.pdf = preview.NewPDF(sess.win.native, path, fetch)
@@ -101,7 +126,7 @@ func (sess *Session) readImage(t *Tab) {
 	go func() {
 		var img preview.Image
 		if info, err := sess.machine.Stat(sess.ctx, path); err == nil {
-			img = preview.ImageFile(sess.ctx, sess.machine, info)
+			img = preview.ImageFile(sess.ctx, sess.machine.id, sess.machine, info)
 		} else {
 			img = preview.Image{Name: path, Key: "error:" + err.Error(), Load: func() ([]byte, error) { return nil, err }}
 		}
@@ -118,27 +143,210 @@ func (sess *Session) readImage(t *Tab) {
 	}()
 }
 
-// fetchPDF copies the PDF at path to this computer, into dir, and returns
-// the copy's path. Its name tells the machine, and the file's path, size
-// and time, so that a file that didn't change is copied once.
-func (m *machine) fetchPDF(ctx context.Context, path, dir string) (string, error) {
+const (
+	pdfCacheMaxBytes = 128 << 20
+	pdfCacheMaxAge   = 7 * 24 * time.Hour
+)
+
+// pdfCacheDir returns the directory holding cached remote PDFs, or ""
+// when the cache directory is unavailable.
+func pdfCacheDir() string {
+	dir, err := mygo.App.Path(mygo.PathCache)
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "PDFs")
+}
+
+// pdfCache bounds the local copies of remote PDFs under <PathCache>/PDFs
+// by total size and idle age, while keeping files currently shown by open
+// PDF tabs.
+type pdfCache struct {
+	dir      string
+	maxBytes int64
+	maxAge   time.Duration
+	now      func() time.Time
+
+	mu     sync.Mutex // guards active; never held across I/O
+	active map[string]int
+	ioMu   sync.Mutex // serializes local cache stat/write/prune off the main thread
+}
+
+func newPDFCache(dir string, maxBytes int64, maxAge time.Duration) *pdfCache {
+	return &pdfCache{
+		dir:      dir,
+		maxBytes: maxBytes,
+		maxAge:   maxAge,
+		now:      time.Now,
+		active:   map[string]int{},
+	}
+}
+
+func (c *pdfCache) retain(file string) func() {
+	c.mu.Lock()
+	c.active[file]++
+	c.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			c.mu.Lock()
+			if n := c.active[file]; n <= 1 {
+				delete(c.active, file)
+			} else {
+				c.active[file] = n - 1
+			}
+			c.mu.Unlock()
+		})
+	}
+}
+
+func (c *pdfCache) isActive(file string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.active[file] > 0
+}
+
+// fetch copies the PDF at path from m into the cache directory and returns
+// the local copy's path together with a release function to call when the
+// tab closes. Its name tells the machine, and the file's path, size and
+// time, so that a file that didn't change is copied once.
+func (c *pdfCache) fetch(ctx context.Context, m *machine, path string) (string, func(), error) {
+	dir := c.dir
+	if dir == "" {
+		base, err := mygo.App.Path(mygo.PathCache)
+		if err != nil {
+			return "", nil, err
+		}
+		dir = filepath.Join(base, "PDFs")
+	}
 	info, err := m.Stat(ctx, path)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	id := fmt.Sprintf("%s\x00%s\x00%d\x00%d", m.id, info.Path, info.Size, info.ModTime.UnixNano())
 	file := filepath.Join(dir, fmt.Sprintf("%x.pdf", host.HashOf([]byte(id))))
+	release := c.retain(file)
+
+	c.ioMu.Lock()
 	if _, err := os.Stat(file); err == nil {
-		return file, nil
+		now := c.now()
+		_ = os.Chtimes(file, now, now)
+		c.ioMu.Unlock()
+		return file, release, nil
 	}
+	c.ioMu.Unlock()
+
 	f, err := m.ReadFile(ctx, path, host.Hash{})
 	if err != nil {
-		return "", err
+		release()
+		return "", nil, err
 	}
 	if !f.Exists {
-		return "", fs.ErrNotExist
+		release()
+		return "", nil, fs.ErrNotExist
 	}
-	return file, writeAtomic(file, f.Data)
+
+	c.ioMu.Lock()
+	err = writeAtomic(file, f.Data)
+	if err == nil {
+		now := c.now()
+		_ = os.Chtimes(file, now, now)
+		c.pruneLocked(dir)
+	}
+	c.ioMu.Unlock()
+	if err != nil {
+		release()
+		return "", nil, err
+	}
+	return file, release, nil
+}
+
+// pruneAsync removes stale or excess unreferenced PDFs on a background
+// goroutine.
+func (c *pdfCache) pruneAsync() {
+	if c.dir == "" {
+		return
+	}
+	go c.prune()
+}
+
+func (c *pdfCache) prune() {
+	if c.dir == "" {
+		return
+	}
+	c.ioMu.Lock()
+	defer c.ioMu.Unlock()
+	c.pruneLocked(c.dir)
+}
+
+type cachedPDF struct {
+	path    string
+	size    int64
+	modTime time.Time
+}
+
+func (c *pdfCache) pruneLocked(dir string) {
+	if dir == "" {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	now := c.now()
+	cutoff := now.Add(-c.maxAge)
+	var total int64
+	var evictable []cachedPDF
+	for _, de := range entries {
+		if de.IsDir() {
+			continue
+		}
+		name := de.Name()
+		full := filepath.Join(dir, name)
+		if strings.HasPrefix(name, ".state-") {
+			_ = os.Remove(full)
+			continue
+		}
+		if !strings.EqualFold(filepath.Ext(name), ".pdf") {
+			continue
+		}
+		fi, err := de.Info()
+		if err != nil || !fi.Mode().IsRegular() {
+			continue
+		}
+		active := c.isActive(full)
+		if !active && c.maxAge > 0 && fi.ModTime().Before(cutoff) {
+			if err := os.Remove(full); err == nil || errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			total += fi.Size()
+			continue
+		}
+		total += fi.Size()
+		if !active {
+			evictable = append(evictable, cachedPDF{path: full, size: fi.Size(), modTime: fi.ModTime()})
+		}
+	}
+	if c.maxBytes <= 0 || total <= c.maxBytes {
+		return
+	}
+	slices.SortFunc(evictable, func(a, b cachedPDF) int {
+		if d := a.modTime.Compare(b.modTime); d != 0 {
+			return d
+		}
+		return cmp.Compare(a.path, b.path)
+	})
+	for _, item := range evictable {
+		if total <= c.maxBytes {
+			break
+		}
+		if c.isActive(item.path) {
+			continue
+		}
+		if err := os.Remove(item.path); err == nil || errors.Is(err, fs.ErrNotExist) {
+			total -= item.size
+		}
+	}
 }
 
 // reloadImages asks again for the images in or under dir, as a watch
@@ -179,6 +387,7 @@ func (sess *Session) markdownView(t *Tab, doc *document.Document) {
 		src := preview.MarkdownSource{
 			Buffer:  doc.Buffer(),
 			Version: doc.Version().Get,
+			Scope:   sess.machine.id,
 			Files:   sess.machine,
 			Paths:   sess.machine.paths,
 			Path:    path,

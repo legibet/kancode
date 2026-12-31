@@ -49,6 +49,7 @@ type App struct {
 	local               *machine
 	remotes             map[string]*machine
 	leaving             map[string]<-chan struct{} // by machine, closed once the link last let go of has ended
+	pdfs                *pdfCache
 	localHistoryEnabled *ui.Signal[bool]
 	timelineHideLocal   *ui.Signal[bool]
 	timelineHideGit     *ui.Signal[bool]
@@ -83,6 +84,7 @@ func Run() {
 	a.timelineHideGit = ui.NewSignal(a.state.TimelineHideGit)
 	a.local = newLocalMachine(a)
 	a.remotes, a.leaving = map[string]*machine{}, map[string]<-chan struct{}{}
+	a.pdfs = newPDFCache(pdfCacheDir(), pdfCacheMaxBytes, pdfCacheMaxAge)
 	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
 		a.openArgs(args, workingDir)
 	})
@@ -143,6 +145,7 @@ func Run() {
 			m.restoreBackups()
 			m.history.PruneAsync()
 		}
+		a.pdfs.pruneAsync()
 		// The windows open as the app last quit, each where it was, and
 		// what the command line asks for; with none of them, the projects
 		// used lately to choose from.
