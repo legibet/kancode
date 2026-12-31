@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
+	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -261,65 +264,193 @@ func (s clientService) Bye(context.Context) error {
 	return nil
 }
 
-// keyed is a lock for each key in use.
+// keyed is a reader-writer lock for each key in use. Waiters are served
+// in arrival order so exclusive operations are not starved by shared ones.
 type keyed struct {
 	mu    sync.Mutex
 	locks map[string]*keyedLock
 }
 
 type keyedLock struct {
-	held chan struct{} // holds a value while locked
-	uses int
+	uses    int
+	readers int
+	writer  bool
+	waiters []*keyedWaiter
 }
 
-// lock locks key and returns what unlocks it, or ctx's error if ctx ends
-// before its turn.
-func (k *keyed) lock(ctx context.Context, key string) (unlock func(), err error) {
+type keyedWaiter struct {
+	exclusive bool
+	ready     chan struct{}
+}
+
+// lock locks every path in paths exclusively and every ancestor directory
+// of those paths shared, in a single deterministic order (top-down for
+// absolute paths). If ctx ends before all locks are held, any lock
+// already taken is released and ctx's error is returned.
+func (k *keyed) lock(ctx context.Context, paths ...string) (unlock func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	modes := make(map[string]bool, len(paths)*4)
+	for _, p := range paths {
+		modes[p] = true
+	}
+	for _, p := range paths {
+		for cur := p; ; {
+			parent := filepath.Dir(cur)
+			if parent == cur {
+				break
+			}
+			if _, ok := modes[parent]; !ok {
+				modes[parent] = false
+			}
+			cur = parent
+		}
+	}
+	keys := slices.Sorted(maps.Keys(modes))
+	unlocks := make([]func(), 0, len(keys))
+	releaseAll := func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}
+	for _, key := range keys {
+		u, err := k.acquire(ctx, key, modes[key])
+		if err != nil {
+			releaseAll()
+			return nil, err
+		}
+		unlocks = append(unlocks, u)
+	}
+	return releaseAll, nil
+}
+
+// acquire locks key exclusively or shared and returns what unlocks it, or
+// ctx's error if ctx ends before its turn.
+func (k *keyed) acquire(ctx context.Context, key string, exclusive bool) (unlock func(), err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	k.mu.Lock()
 	if k.locks == nil {
 		k.locks = map[string]*keyedLock{}
 	}
 	l := k.locks[key]
 	if l == nil {
-		l = &keyedLock{held: make(chan struct{}, 1)}
+		l = &keyedLock{}
 		k.locks[key] = l
 	}
 	l.uses++
+	if exclusive {
+		if !l.writer && l.readers == 0 && len(l.waiters) == 0 {
+			l.writer = true
+			k.mu.Unlock()
+			return func() { k.unlock(key, l, true) }, nil
+		}
+	} else {
+		if !l.writer && len(l.waiters) == 0 {
+			l.readers++
+			k.mu.Unlock()
+			return func() { k.unlock(key, l, false) }, nil
+		}
+	}
+	w := &keyedWaiter{exclusive: exclusive, ready: make(chan struct{})}
+	l.waiters = append(l.waiters, w)
 	k.mu.Unlock()
-	release := func() {
+
+	select {
+	case <-w.ready:
+		// Its turn and the end of ctx may have come together.
+		if err := ctx.Err(); err != nil {
+			k.unlock(key, l, exclusive)
+			return nil, err
+		}
+		return func() { k.unlock(key, l, exclusive) }, nil
+	case <-ctx.Done():
 		k.mu.Lock()
-		if l.uses--; l.uses == 0 {
-			delete(k.locks, key)
+		select {
+		case <-w.ready:
+			k.unlockLocked(key, l, exclusive)
+		default:
+			if i := slices.Index(l.waiters, w); i >= 0 {
+				l.waiters = slices.Delete(l.waiters, i, i+1)
+			}
+			l.uses--
+			k.wakeLocked(l)
+			if l.uses == 0 {
+				delete(k.locks, key)
+			}
 		}
 		k.mu.Unlock()
-	}
-	select {
-	case l.held <- struct{}{}:
-	case <-ctx.Done():
-		release()
 		return nil, ctx.Err()
 	}
-	// Its turn and the end of ctx may have come together.
-	if err := ctx.Err(); err != nil {
-		<-l.held
-		release()
-		return nil, err
+}
+
+func (k *keyed) unlock(key string, l *keyedLock, exclusive bool) {
+	k.mu.Lock()
+	k.unlockLocked(key, l, exclusive)
+	k.mu.Unlock()
+}
+
+func (k *keyed) unlockLocked(key string, l *keyedLock, exclusive bool) {
+	if exclusive {
+		l.writer = false
+	} else {
+		l.readers--
 	}
-	return func() {
-		<-l.held
-		release()
-	}, nil
+	l.uses--
+	k.wakeLocked(l)
+	if l.uses == 0 {
+		delete(k.locks, key)
+	}
+}
+
+func (k *keyed) wakeLocked(l *keyedLock) {
+	for len(l.waiters) > 0 {
+		w := l.waiters[0]
+		if w.exclusive {
+			if l.writer || l.readers > 0 {
+				return
+			}
+			l.waiters[0] = nil
+			l.waiters = l.waiters[1:]
+			l.writer = true
+			close(w.ready)
+			break
+		}
+		if l.writer {
+			return
+		}
+		l.waiters[0] = nil
+		l.waiters = l.waiters[1:]
+		l.readers++
+		close(w.ready)
+	}
+	if len(l.waiters) == 0 {
+		l.waiters = nil
+	}
 }
 
 // hostService is host.Host's methods as calls, but those of worktrees.
 //
-// The reads and writes of a file take their turn, and a write whose
-// connection ended before its turn is not made. A client that lost its
-// connection under a write can thus tell, by reading the file over the
-// next, whether the write was made: none of its own comes after.
+// File reads, writes, creates, moves, and removes take turns on their
+// canonical paths (with shared locks on canonical ancestor directories),
+// and an operation whose connection ended before its turn is not made.
+// A client that lost its connection under a write can thus tell, by
+// reading the file over the next, whether the write was made: none of
+// its own comes after, nor does a concurrent mutation overlap it.
 type hostService struct {
 	h     host.Host
 	files *keyed
+}
+
+func (s hostService) canonical(path string) string {
+	if c, ok := s.h.(interface{ Canonical(string) (string, error) }); ok {
+		if real, err := c.Canonical(path); err == nil {
+			return real
+		}
+	}
+	return filepath.Clean(path)
 }
 
 func (s hostService) Info(ctx context.Context) (host.Info, error) { return s.h.Info(ctx) }
@@ -327,7 +458,7 @@ func (s hostService) Info(ctx context.Context) (host.Info, error) { return s.h.I
 func (s hostService) GitVersion(ctx context.Context) (string, error) { return s.h.GitVersion(ctx) }
 
 func (s hostService) ReadFile(ctx context.Context, path string, unless host.Hash) (host.File, error) {
-	unlock, err := s.files.lock(ctx, path)
+	unlock, err := s.files.lock(ctx, s.canonical(path))
 	if err != nil {
 		return host.File{}, err
 	}
@@ -336,7 +467,7 @@ func (s hostService) ReadFile(ctx context.Context, path string, unless host.Hash
 }
 
 func (s hostService) WriteFile(ctx context.Context, w host.Write) (host.Written, error) {
-	unlock, err := s.files.lock(ctx, w.Path)
+	unlock, err := s.files.lock(ctx, s.canonical(w.Path))
 	if err != nil {
 		return host.Written{}, err
 	}
@@ -353,14 +484,31 @@ func (s hostService) ReadDir(ctx context.Context, dir string) ([]host.DirEntry, 
 }
 
 func (s hostService) Create(ctx context.Context, path string, dir bool) error {
+	unlock, err := s.files.lock(ctx, s.canonical(path))
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return s.h.Create(ctx, path, dir)
 }
 
 func (s hostService) Move(ctx context.Context, from, to string) (host.Moved, error) {
+	unlock, err := s.files.lock(ctx, s.canonical(from), s.canonical(to))
+	if err != nil {
+		return host.Moved{}, err
+	}
+	defer unlock()
 	return s.h.Move(ctx, from, to)
 }
 
-func (s hostService) Remove(ctx context.Context, path string) error { return s.h.Remove(ctx, path) }
+func (s hostService) Remove(ctx context.Context, path string) error {
+	unlock, err := s.files.lock(ctx, s.canonical(path))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return s.h.Remove(ctx, path)
+}
 
 func (s hostService) Locate(ctx context.Context, path string) (Place, error) {
 	pl, err := s.h.Locate(ctx, path)

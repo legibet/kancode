@@ -89,6 +89,9 @@ func (*Host) Info(context.Context) (host.Info, error) {
 // Paths implements host.Host.
 func (*Host) Paths() host.Paths { return host.Paths{} }
 
+// Canonical returns the canonical identity of path on this host.
+func (*Host) Canonical(path string) (string, error) { return Canonical(path) }
+
 // GitVersion implements host.Host. A git installed or fixed meanwhile
 // is used from the process's next start on.
 func (h *Host) GitVersion(context.Context) (string, error) { return h.gitVersion() }

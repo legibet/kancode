@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -518,5 +519,670 @@ func TestProbeDropsAConnectionThatAnswersNothing(t *testing.T) {
 		if _, err := h.ReadFile(ctx, "/a", host.Hash{}); !errors.Is(err, host.ErrOffline) {
 			t.Errorf("a call after it: %v, want host.ErrOffline", err)
 		}
+	})
+}
+
+// gateHost wraps a host.Host to pause file operations at test-controlled
+// gates and optionally override path canonicalization (for simulating
+// case-insensitive volumes on case-sensitive test machines).
+type gateHost struct {
+	host.Host
+	canonical func(string) (string, error)
+	onRead    func(path string)
+	onWrite   func(path string)
+	onCreate  func(path string)
+	onMove    func(from, to string)
+	onRemove  func(path string)
+}
+
+func (g *gateHost) Canonical(path string) (string, error) {
+	if g.canonical != nil {
+		return g.canonical(path)
+	}
+	if c, ok := g.Host.(interface{ Canonical(string) (string, error) }); ok {
+		return c.Canonical(path)
+	}
+	return filepath.Clean(path), nil
+}
+
+func (g *gateHost) ReadFile(ctx context.Context, path string, unless host.Hash) (host.File, error) {
+	if g.onRead != nil {
+		g.onRead(path)
+	}
+	return g.Host.ReadFile(ctx, path, unless)
+}
+
+func (g *gateHost) WriteFile(ctx context.Context, w host.Write) (host.Written, error) {
+	if g.onWrite != nil {
+		g.onWrite(w.Path)
+	}
+	return g.Host.WriteFile(ctx, w)
+}
+
+func (g *gateHost) Create(ctx context.Context, path string, dir bool) error {
+	if g.onCreate != nil {
+		g.onCreate(path)
+	}
+	return g.Host.Create(ctx, path, dir)
+}
+
+func (g *gateHost) Move(ctx context.Context, from, to string) (host.Moved, error) {
+	if g.onMove != nil {
+		g.onMove(from, to)
+	}
+	return g.Host.Move(ctx, from, to)
+}
+
+func (g *gateHost) Remove(ctx context.Context, path string) error {
+	if g.onRemove != nil {
+		g.onRemove(path)
+	}
+	return g.Host.Remove(ctx, path)
+}
+
+func (s *stubHost) Create(context.Context, string, bool) error { return nil }
+
+func (s *stubHost) Move(_ context.Context, from, to string) (host.Moved, error) {
+	return host.Moved{From: from, To: to}, nil
+}
+
+func (s *stubHost) Remove(context.Context, string) error { return nil }
+
+// A write and read reaching the same file through a symlink alias take
+// turns on its canonical path, and a write queued through the alias
+// when its connection ends never mutates disk.
+func TestFileLocksSerializeSymlinkAlias(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := filepath.Join(dir, "real.txt")
+	alias := filepath.Join(dir, "alias.txt")
+	if err := os.WriteFile(target, []byte("initial"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, alias); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	t.Run("late write through symlink aborts on reconnect", func(t *testing.T) {
+		bubble(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			readStarted := make(chan struct{})
+			readRelease := make(chan struct{})
+			var writes atomic.Int32
+			gh := &gateHost{
+				Host: local.New(),
+				onRead: func(string) {
+					select {
+					case <-readStarted:
+					default:
+						close(readStarted)
+						<-readRelease
+					}
+				},
+				onWrite: func(string) { writes.Add(1) },
+			}
+			srv, h := NewServer(gh), NewHost("test")
+			l, _ := attach(t, ctx, srv, h, delay)
+			defer l.cut()
+
+			// Read through the real path holds the canonical lock; write through
+			// the symlink alias must wait behind it.
+			go func() { _, _ = h.ReadFile(ctx, target, host.Hash{}) }()
+			<-readStarted
+			failed := make(chan error, 1)
+			go func() {
+				_, err := h.WriteFile(ctx, host.Write{Path: alias, Data: []byte("stale")})
+				failed <- err
+			}()
+			time.Sleep(3 * delay)
+			l.cut()
+			if err := <-failed; !errors.Is(err, host.ErrUnanswered) {
+				t.Fatalf("WriteFile: %v, want host.ErrUnanswered", err)
+			}
+
+			// Reconnecting cancels the prior connection; releasing the read must
+			// not allow the queued symlink write to execute.
+			l, _ = attach(t, ctx, srv, h, delay)
+			defer l.cut()
+			close(readRelease)
+			synctest.Wait()
+
+			if n := writes.Load(); n != 0 {
+				t.Errorf("%d writes ran after reconnect, want 0", n)
+			}
+			got, err := h.ReadFile(ctx, target, host.Hash{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(got.Data) != "initial" {
+				t.Errorf("file content = %q, want %q", got.Data, "initial")
+			}
+		})
+	})
+
+	t.Run("read waits for in-flight write through symlink", func(t *testing.T) {
+		bubble(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			writeStarted := make(chan struct{})
+			writeRelease := make(chan struct{})
+			var readEntered atomic.Bool
+			gh := &gateHost{
+				Host: local.New(),
+				onWrite: func(string) {
+					close(writeStarted)
+					<-writeRelease
+				},
+				onRead: func(string) { readEntered.Store(true) },
+			}
+			srv, h := NewServer(gh), NewHost("test")
+			l, _ := attach(t, ctx, srv, h, delay)
+			defer l.cut()
+
+			writeDone := make(chan error, 1)
+			go func() {
+				_, err := h.WriteFile(ctx, host.Write{Path: alias, Data: []byte("updated")})
+				writeDone <- err
+			}()
+			<-writeStarted
+
+			readDone := make(chan host.File, 1)
+			go func() {
+				f, err := h.ReadFile(ctx, target, host.Hash{})
+				if err != nil {
+					t.Error(err)
+				}
+				readDone <- f
+			}()
+			time.Sleep(3 * delay)
+			synctest.Wait()
+			if readEntered.Load() {
+				t.Fatal("ReadFile entered while WriteFile through symlink was still active")
+			}
+
+			close(writeRelease)
+			if err := <-writeDone; err != nil {
+				t.Fatal(err)
+			}
+			f := <-readDone
+			if string(f.Data) != "updated" {
+				t.Errorf("ReadFile = %q, want %q", f.Data, "updated")
+			}
+		})
+	})
+}
+
+// On a case-insensitive volume, operations using different case
+// spellings of the same path serialize on the same canonical lock key.
+func TestFileLocksSerializeCaseVariants(t *testing.T) {
+	fold := func(p string) (string, error) {
+		return strings.ToLower(filepath.Clean(p)), nil
+	}
+	bubble(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		readStarted := make(chan struct{})
+		readRelease := make(chan struct{})
+		stub := &stubHost{}
+		gh := &gateHost{
+			Host:      stub,
+			canonical: fold,
+			onRead: func(string) {
+				close(readStarted)
+				<-readRelease
+			},
+		}
+		srv, h := NewServer(gh), NewHost("test")
+		l, _ := attach(t, ctx, srv, h, delay)
+		defer l.cut()
+
+		go func() { _, _ = h.ReadFile(ctx, "/dir/Readme.md", host.Hash{}) }()
+		<-readStarted
+		failed := make(chan error, 1)
+		go func() {
+			_, err := h.WriteFile(ctx, host.Write{Path: "/dir/README.MD", Data: []byte("stale")})
+			failed <- err
+		}()
+		time.Sleep(3 * delay)
+		l.cut()
+		if err := <-failed; !errors.Is(err, host.ErrUnanswered) {
+			t.Fatalf("WriteFile: %v, want host.ErrUnanswered", err)
+		}
+
+		l, _ = attach(t, ctx, srv, h, delay)
+		defer l.cut()
+		close(readRelease)
+		synctest.Wait()
+		if n := stub.wrote.Load(); n != 0 {
+			t.Errorf("%d writes ran across case variant after reconnect, want 0", n)
+		}
+	})
+}
+
+// Create, Move, and Remove block behind an active WriteFile on the same
+// canonical file and never overlap with it.
+func TestMutationsBlockBehindActiveWriteFile(t *testing.T) {
+	for _, op := range []string{"Create", "Move", "Remove"} {
+		t.Run(op, func(t *testing.T) {
+			dir, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(dir, "file.txt")
+			dest := filepath.Join(dir, "moved.txt")
+
+			bubble(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				writeStarted := make(chan struct{})
+				writeRelease := make(chan struct{})
+				var active atomic.Int32
+				var overlapped atomic.Bool
+				var opEntered atomic.Bool
+				enter := func() {
+					opEntered.Store(true)
+					if active.Add(1) != 1 {
+						overlapped.Store(true)
+					}
+					active.Add(-1)
+				}
+				gh := &gateHost{
+					Host: local.New(),
+					onWrite: func(string) {
+						active.Add(1)
+						close(writeStarted)
+						<-writeRelease
+						active.Add(-1)
+					},
+					onCreate: func(string) { enter() },
+					onMove:   func(string, string) { enter() },
+					onRemove: func(string) { enter() },
+				}
+				srv, h := NewServer(gh), NewHost("test")
+				l, _ := attach(t, ctx, srv, h, delay)
+				defer l.cut()
+
+				writeDone := make(chan error, 1)
+				go func() {
+					_, err := h.WriteFile(ctx, host.Write{Path: file, Data: []byte("body")})
+					writeDone <- err
+				}()
+				<-writeStarted
+
+				opDone := make(chan error, 1)
+				go func() {
+					switch op {
+					case "Create":
+						opDone <- h.Create(ctx, file, false)
+					case "Move":
+						_, err := h.Move(ctx, file, dest)
+						opDone <- err
+					case "Remove":
+						opDone <- h.Remove(ctx, file)
+					}
+				}()
+				time.Sleep(3 * delay)
+				synctest.Wait()
+				if opEntered.Load() {
+					t.Fatalf("%s entered while WriteFile was still active", op)
+				}
+
+				close(writeRelease)
+				if err := <-writeDone; err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				opErr := <-opDone
+				if overlapped.Load() {
+					t.Fatalf("%s overlapped with WriteFile", op)
+				}
+				switch op {
+				case "Create":
+					if !errors.Is(opErr, os.ErrExist) {
+						t.Errorf("Create after WriteFile: %v, want os.ErrExist", opErr)
+					}
+				case "Move":
+					if opErr != nil {
+						t.Fatalf("Move: %v", opErr)
+					}
+					if data, err := os.ReadFile(dest); err != nil || string(data) != "body" {
+						t.Errorf("moved file = %q, %v; want %q", data, err, "body")
+					}
+				case "Remove":
+					if opErr != nil {
+						t.Fatalf("Remove: %v", opErr)
+					}
+					if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("removed file stat = %v, want os.ErrNotExist", err)
+					}
+				}
+			})
+		})
+	}
+}
+
+// A directory Move or Remove waits for any in-flight WriteFile on a
+// descendant file to finish, and a late WriteFile queued behind a
+// directory Remove aborts when its connection ends.
+func TestDirectoryMutationsWaitForDescendantWriteFile(t *testing.T) {
+	for _, op := range []string{"Move", "Remove"} {
+		t.Run(op, func(t *testing.T) {
+			root, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			dir := filepath.Join(root, "dir")
+			sub := filepath.Join(dir, "sub")
+			if err := os.MkdirAll(sub, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			file := filepath.Join(sub, "a.txt")
+			moved := filepath.Join(root, "moved")
+
+			bubble(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				writeStarted := make(chan struct{})
+				writeRelease := make(chan struct{})
+				var opEntered atomic.Bool
+				gh := &gateHost{
+					Host: local.New(),
+					onWrite: func(string) {
+						close(writeStarted)
+						<-writeRelease
+					},
+					onMove:   func(string, string) { opEntered.Store(true) },
+					onRemove: func(string) { opEntered.Store(true) },
+				}
+				srv, h := NewServer(gh), NewHost("test")
+				l, _ := attach(t, ctx, srv, h, delay)
+				defer l.cut()
+
+				writeDone := make(chan error, 1)
+				go func() {
+					_, err := h.WriteFile(ctx, host.Write{Path: file, Data: []byte("hello")})
+					writeDone <- err
+				}()
+				<-writeStarted
+
+				opDone := make(chan error, 1)
+				go func() {
+					if op == "Move" {
+						_, err := h.Move(ctx, dir, moved)
+						opDone <- err
+					} else {
+						opDone <- h.Remove(ctx, dir)
+					}
+				}()
+				time.Sleep(3 * delay)
+				synctest.Wait()
+				if opEntered.Load() {
+					t.Fatalf("directory %s entered while descendant WriteFile was active", op)
+				}
+
+				close(writeRelease)
+				if err := <-writeDone; err != nil {
+					t.Fatalf("WriteFile: %v", err)
+				}
+				if err := <-opDone; err != nil {
+					t.Fatalf("directory %s: %v", op, err)
+				}
+				if op == "Remove" {
+					if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+						t.Errorf("dir stat after Remove = %v, want os.ErrNotExist", err)
+					}
+				} else {
+					if data, err := os.ReadFile(filepath.Join(moved, "sub", "a.txt")); err != nil || string(data) != "hello" {
+						t.Errorf("moved descendant = %q, %v; want %q", data, err, "hello")
+					}
+				}
+			})
+		})
+	}
+
+	t.Run("queued write behind directory Remove aborts on reconnect", func(t *testing.T) {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(root, "dir")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, "a.txt")
+
+		bubble(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			removeStarted := make(chan struct{})
+			removeRelease := make(chan struct{})
+			var writes atomic.Int32
+			gh := &gateHost{
+				Host: local.New(),
+				onRemove: func(string) {
+					close(removeStarted)
+					<-removeRelease
+				},
+				onWrite: func(string) { writes.Add(1) },
+			}
+			srv, h := NewServer(gh), NewHost("test")
+			l, _ := attach(t, ctx, srv, h, delay)
+			defer l.cut()
+
+			removeDone := make(chan error, 1)
+			go func() { removeDone <- h.Remove(ctx, dir) }()
+			<-removeStarted
+
+			writeFailed := make(chan error, 1)
+			go func() {
+				_, err := h.WriteFile(ctx, host.Write{Path: file, Data: []byte("late")})
+				writeFailed <- err
+			}()
+			time.Sleep(3 * delay)
+			l.cut()
+			if err := <-writeFailed; !errors.Is(err, host.ErrUnanswered) {
+				t.Fatalf("WriteFile: %v, want host.ErrUnanswered", err)
+			}
+
+			l, _ = attach(t, ctx, srv, h, delay)
+			defer l.cut()
+			close(removeRelease)
+			<-removeDone
+			synctest.Wait()
+
+			if n := writes.Load(); n != 0 {
+				t.Errorf("%d late writes ran after reconnect, want 0", n)
+			}
+			if _, err := os.Stat(file); !errors.Is(err, os.ErrNotExist) {
+				t.Errorf("file stat = %v, want os.ErrNotExist", err)
+			}
+		})
+	})
+}
+
+// A case-only Move on a case-insensitive volume and two concurrent Move
+// calls in opposite directions complete without deadlock.
+func TestMoveDeadlockFreedom(t *testing.T) {
+	t.Run("case-only rename", func(t *testing.T) {
+		bubble(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			gh := &gateHost{
+				Host: &stubHost{},
+				canonical: func(p string) (string, error) {
+					return strings.ToLower(filepath.Clean(p)), nil
+				},
+			}
+			srv, h := NewServer(gh), NewHost("test")
+			l, _ := attach(t, ctx, srv, h, delay)
+			defer l.cut()
+
+			m, err := h.Move(ctx, "/dir/readme.md", "/dir/README.md")
+			if err != nil {
+				t.Fatalf("Move: %v", err)
+			}
+			if m.From != "/dir/readme.md" || m.To != "/dir/README.md" {
+				t.Errorf("Move = %+v", m)
+			}
+		})
+	})
+
+	t.Run("opposite-direction concurrent moves", func(t *testing.T) {
+		bubble(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			srv, h := NewServer(&stubHost{}), NewHost("test")
+			l, _ := attach(t, ctx, srv, h, delay)
+			defer l.cut()
+
+			var wg sync.WaitGroup
+			for range 10 {
+				wg.Go(func() {
+					if _, err := h.Move(ctx, "/dir/a", "/dir/b"); err != nil {
+						t.Error(err)
+					}
+				})
+				wg.Go(func() {
+					if _, err := h.Move(ctx, "/dir/b", "/dir/a"); err != nil {
+						t.Error(err)
+					}
+				})
+				wg.Go(func() {
+					if _, err := h.Move(ctx, "/d1/x", "/d2/y"); err != nil {
+						t.Error(err)
+					}
+				})
+				wg.Go(func() {
+					if _, err := h.Move(ctx, "/d2/y", "/d1/x"); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			wg.Wait()
+		})
+	})
+}
+
+// Operations on sibling files in the same directory run concurrently
+// because ancestor directories are locked shared.
+func TestSiblingFilesRunConcurrently(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	fileA := filepath.Join(dir, "a.txt")
+	fileB := filepath.Join(dir, "b.txt")
+
+	bubble(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		aStarted := make(chan struct{})
+		aRelease := make(chan struct{})
+		gh := &gateHost{
+			Host: local.New(),
+			onWrite: func(path string) {
+				if path == fileA {
+					close(aStarted)
+					<-aRelease
+				}
+			},
+		}
+		srv, h := NewServer(gh), NewHost("test")
+		l, _ := attach(t, ctx, srv, h, delay)
+		defer l.cut()
+
+		aDone := make(chan error, 1)
+		go func() {
+			_, err := h.WriteFile(ctx, host.Write{Path: fileA, Data: []byte("a")})
+			aDone <- err
+		}()
+		<-aStarted
+
+		// While fileA's write is paused, writing and reading sibling fileB
+		// must complete without waiting for fileA.
+		if _, err := h.WriteFile(ctx, host.Write{Path: fileB, Data: []byte("b")}); err != nil {
+			t.Fatalf("sibling WriteFile: %v", err)
+		}
+		f, err := h.ReadFile(ctx, fileB, host.Hash{})
+		if err != nil || string(f.Data) != "b" {
+			t.Fatalf("sibling ReadFile = %q, %v; want %q", f.Data, err, "b")
+		}
+
+		close(aRelease)
+		if err := <-aDone; err != nil {
+			t.Fatalf("fileA WriteFile: %v", err)
+		}
+	})
+}
+
+// A caller canceled while waiting for a target lock releases all
+// ancestor locks it already acquired so directory operations proceed.
+func TestCanceledWaiterReleasesAncestorLocks(t *testing.T) {
+	bubble(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		var k keyed
+		unlock1, err := k.lock(ctx, "/dir/a.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		waitCtx, cancelWait := context.WithCancel(ctx)
+		waitErr := make(chan error, 1)
+		go func() {
+			_, err := k.lock(waitCtx, "/dir/a.txt")
+			waitErr <- err
+		}()
+		synctest.Wait()
+
+		cancelWait()
+		if err := <-waitErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled waiter: %v, want context.Canceled", err)
+		}
+
+		unlock1()
+		// An exclusive lock on the ancestor directory must succeed immediately
+		// if the canceled waiter released its shared lock on /dir.
+		unlockDir, err := k.lock(ctx, "/dir")
+		if err != nil {
+			t.Fatalf("ancestor exclusive lock: %v", err)
+		}
+		unlockDir()
+
+		// Canceling an exclusive directory waiter must also wake a shared
+		// descendant waiter queued behind it while another descendant still
+		// holds the shared directory lock.
+		unlockA, err := k.lock(ctx, "/dir/a.txt")
+		if err != nil {
+			t.Fatal(err)
+		}
+		dirCtx, cancelDir := context.WithCancel(ctx)
+		dirErr := make(chan error, 1)
+		go func() {
+			_, err := k.lock(dirCtx, "/dir")
+			dirErr <- err
+		}()
+		synctest.Wait()
+
+		bDone := make(chan error, 1)
+		go func() {
+			unlockB, err := k.lock(ctx, "/dir/b.txt")
+			if err == nil {
+				unlockB()
+			}
+			bDone <- err
+		}()
+		synctest.Wait()
+
+		cancelDir()
+		if err := <-dirErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled directory waiter: %v, want context.Canceled", err)
+		}
+		if err := <-bDone; err != nil {
+			t.Fatalf("shared waiter behind canceled exclusive waiter: %v", err)
+		}
+		unlockA()
 	})
 }
