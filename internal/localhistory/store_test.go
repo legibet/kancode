@@ -8,13 +8,15 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/legibet/kancode/internal/host"
 )
 
 func TestRecordBeforeSaveAndMergeWindow(t *testing.T) {
 	dir := t.TempDir()
 	var mu sync.Mutex
 	var changed []string
-	st := New(dir, true, func(paths []string) {
+	st := New(dir, host.Paths{}, true, func(paths []string) {
 		mu.Lock()
 		changed = append(changed, paths...)
 		mu.Unlock()
@@ -114,7 +116,7 @@ func TestRecordBeforeSaveAndMergeWindow(t *testing.T) {
 }
 
 func TestNewFileNoBeforeAndEmptyBefore(t *testing.T) {
-	st := New(t.TempDir(), true, nil)
+	st := New(t.TempDir(), host.Paths{}, true, nil)
 	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 
 	// Brand-new file has no Before Save.
@@ -140,7 +142,7 @@ func TestNewFileNoBeforeAndEmptyBefore(t *testing.T) {
 
 func TestLimitsAndBlobPruning(t *testing.T) {
 	dir := t.TempDir()
-	st := New(dir, true, nil)
+	st := New(dir, host.Paths{}, true, nil)
 	path := "/work/big.txt"
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
@@ -177,7 +179,7 @@ func TestLimitsAndBlobPruning(t *testing.T) {
 }
 
 func TestMoveFileAndDirectory(t *testing.T) {
-	st := New(t.TempDir(), true, nil)
+	st := New(t.TempDir(), host.Paths{}, true, nil)
 	repo := t.TempDir()
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
@@ -221,8 +223,80 @@ func TestMoveFileAndDirectory(t *testing.T) {
 	}
 }
 
+func TestMovePOSIXDirectory(t *testing.T) {
+	var mu sync.Mutex
+	var changed []string
+	st := New(t.TempDir(), host.POSIX, true, func(paths []string) {
+		mu.Lock()
+		changed = append(changed, paths...)
+		mu.Unlock()
+	})
+	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	st.Record(Record{Path: "/work/pkg/a.go", Source: SourceSave, After: []byte("a1"), Time: t0})
+	st.Record(Record{Path: "/work/pkg/sub/b.go", Source: SourceSave, After: []byte("b1"), Time: t0.Add(time.Minute)})
+	st.Record(Record{Path: "/work/pkg2/c.go", Source: SourceSave, After: []byte("c1"), Time: t0.Add(2 * time.Minute)})
+	st.Flush()
+
+	mu.Lock()
+	changed = nil
+	mu.Unlock()
+
+	// Moving to the same cleaned path is a no-op.
+	st.Move("/work/pkg/", "/work/pkg")
+	st.Flush()
+	mu.Lock()
+	if len(changed) != 0 {
+		t.Fatalf("no-op move triggered onChange: %+v", changed)
+	}
+	mu.Unlock()
+
+	// Trailing slashes on from and to are cleaned, nested files move, and
+	// sibling prefix /work/pkg2/c.go is untouched.
+	st.Move("/work/pkg/", "/work/internal/pkg/")
+	st.Flush()
+
+	files, err := st.Files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 3 {
+		t.Fatalf("got %d files, want 3: %+v", len(files), files)
+	}
+	gotPaths := map[string]bool{}
+	for _, f := range files {
+		gotPaths[f.Path] = true
+	}
+	for _, want := range []string{
+		"/work/internal/pkg/a.go",
+		"/work/internal/pkg/sub/b.go",
+		"/work/pkg2/c.go",
+	} {
+		if !gotPaths[want] {
+			t.Fatalf("missing expected path %q in %+v", want, files)
+		}
+	}
+
+	if old, _ := st.Entries("/work/pkg/a.go"); len(old) != 0 {
+		t.Fatalf("old path /work/pkg/a.go still has %d entries", len(old))
+	}
+	if old, _ := st.Entries("/work/pkg/sub/b.go"); len(old) != 0 {
+		t.Fatalf("old path /work/pkg/sub/b.go still has %d entries", len(old))
+	}
+	entries, err := st.Entries("/work/internal/pkg/sub/b.go")
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("moved nested file entries = %+v, err = %v", entries, err)
+	}
+	if body, _, err := st.Read("/work/internal/pkg/sub/b.go", entries[0].ID); err != nil || string(body) != "b1" {
+		t.Fatalf("read moved nested file: %q, %v", body, err)
+	}
+	if entries, _ := st.Entries("/work/pkg2/c.go"); len(entries) != 1 {
+		t.Fatalf("sibling /work/pkg2/c.go entries = %d, want 1", len(entries))
+	}
+}
+
 func TestDeleteEntryClearAndPrune(t *testing.T) {
-	st := New(t.TempDir(), true, nil)
+	st := New(t.TempDir(), host.Paths{}, true, nil)
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	oldFile := "/repo/old.go"
 	newFile := "/repo/new.go"
@@ -263,7 +337,7 @@ func TestDeleteEntryClearAndPrune(t *testing.T) {
 }
 
 func TestDisabledSkipsRecording(t *testing.T) {
-	st := New(t.TempDir(), false, nil)
+	st := New(t.TempDir(), host.Paths{}, false, nil)
 	st.Record(Record{Path: "/repo/a.go", Source: SourceSave, After: []byte("hello"), Time: time.Now()})
 	st.Flush()
 	if entries, _ := st.Entries("/repo/a.go"); len(entries) != 0 {
@@ -273,7 +347,7 @@ func TestDisabledSkipsRecording(t *testing.T) {
 
 func TestCorruptManifestPreserved(t *testing.T) {
 	dir := t.TempDir()
-	st := New(dir, true, nil)
+	st := New(dir, host.Paths{}, true, nil)
 	p := filepath.Join(t.TempDir(), "keep.go")
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 

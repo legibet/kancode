@@ -76,7 +76,7 @@ func newMachine(a *App, h host.Host, backupDir, historyDir string) *machine {
 		home: ui.NewSignal(""),
 		git:  ui.NewSignalFunc(gitCheck{}, nil),
 	}
-	m.history = localhistory.New(historyDir, a.settings.LocalHistoryEnabled, m.onHistoryChanged)
+	m.history = localhistory.New(historyDir, m.paths, a.settings.LocalHistoryEnabled, m.onHistoryChanged)
 	m.docs = document.NewRegistry(a.post, h, m.paths, backupDir)
 	m.docs.SetOnSave(localhistory.MaxFileSize, m.onDocumentSaved)
 	m.docs.SetOnMove(m.history.Move)

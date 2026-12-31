@@ -28,6 +28,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/legibet/kancode/internal/host"
 )
 
 const (
@@ -94,6 +96,7 @@ const manifestVersion = 1
 // Store manages local history on disk under a single root directory.
 type Store struct {
 	dir      string
+	paths    host.Paths
 	enabled  atomic.Bool
 	onChange func([]string)
 
@@ -105,11 +108,12 @@ type Store struct {
 	idle    sync.WaitGroup
 }
 
-// New returns a local history store rooted at dir. An empty dir disables
-// storage cleanly. onChange, if non-nil, is called after mutations with the
-// affected canonical file paths (nil means all files, e.g. after Clear).
-func New(dir string, enabled bool, onChange func([]string)) *Store {
-	s := &Store{dir: dir, onChange: onChange}
+// New returns a local history store rooted at dir, using paths for the
+// recorded files' path form. An empty dir disables storage cleanly.
+// onChange, if non-nil, is called after mutations with the affected
+// canonical file paths (nil means all files, e.g. after Clear).
+func New(dir string, paths host.Paths, enabled bool, onChange func([]string)) *Store {
+	s := &Store{dir: dir, paths: paths, onChange: onChange}
 	s.enabled.Store(enabled)
 	return s
 }
@@ -476,6 +480,11 @@ func (s *Store) clearLocked() error {
 }
 
 func (s *Store) moveLocked(from, to string) []string {
+	from = s.paths.Clean(from)
+	to = s.paths.Clean(to)
+	if from == to {
+		return nil
+	}
 	var moved []string
 
 	// Fast path: exact file directory exists.
@@ -498,17 +507,20 @@ func (s *Store) moveLocked(from, to string) []string {
 		dst string
 	}
 	var todo []pendingMove
-	prefix := filepath.Clean(from)
 	for _, de := range des {
 		if !de.IsDir() {
 			continue
 		}
 		dir := filepath.Join(s.dir, de.Name())
 		m, ok, err := s.readManifestLocked(dir)
-		if err != nil || !ok || !withinPath(m.Path, prefix) {
+		if err != nil || !ok {
 			continue
 		}
-		dst := to + strings.TrimPrefix(m.Path, prefix)
+		rel, ok := s.paths.Within(from, m.Path)
+		if !ok {
+			continue
+		}
+		dst := s.paths.At(to, rel)
 		todo = append(todo, pendingMove{dir: dir, m: m, dst: dst})
 	}
 	for _, pm := range todo {
@@ -744,14 +756,4 @@ func newID(t time.Time) string {
 	var b [4]byte
 	_, _ = rand.Read(b[:])
 	return fmt.Sprintf("%d-%x", t.UnixNano(), b)
-}
-
-func withinPath(p, dir string) bool {
-	if p == dir {
-		return true
-	}
-	if !strings.HasSuffix(dir, string(filepath.Separator)) {
-		dir += string(filepath.Separator)
-	}
-	return strings.HasPrefix(p, dir)
 }
