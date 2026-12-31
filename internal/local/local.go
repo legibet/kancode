@@ -83,7 +83,7 @@ func loginPath() {
 // Info implements host.Host.
 func (*Host) Info(context.Context) (host.Info, error) {
 	home, err := os.UserHomeDir()
-	return host.Info{OS: runtime.GOOS, Home: home}, err
+	return host.Info{Home: home}, err
 }
 
 // Paths implements host.Host.

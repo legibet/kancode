@@ -5,7 +5,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -51,8 +50,8 @@ func expectRepo(t *testing.T, repo *host.Repo, root, gitDir, commonDir string) {
 
 func testInfo(t *testing.T, h host.Host) {
 	info, err := h.Info(t.Context())
-	if err != nil || info.OS != runtime.GOOS || info.Home == "" {
-		t.Errorf("%+v, %v, want OS %s and a home directory", info, err, runtime.GOOS)
+	if err != nil || info.Home == "" {
+		t.Errorf("%+v, %v, want a home directory", info, err)
 	}
 }
 

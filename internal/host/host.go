@@ -74,8 +74,6 @@ type Host interface {
 
 // Info describes a host.
 type Info struct {
-	// OS is the host's runtime.GOOS.
-	OS string
 	// Home is the user's home directory.
 	Home string
 }
