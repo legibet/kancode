@@ -7,6 +7,8 @@
 package hosttest
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -108,7 +110,7 @@ func expectFile(t *testing.T, path, want string) {
 // expectNothing checks that nothing is at path, not even a symlink.
 func expectNothing(t *testing.T, path string) {
 	t.Helper()
-	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("%s is there (%v), want nothing", path, err)
 	}
 }

@@ -99,7 +99,7 @@ func connect(t *testing.T, svc service) *Client {
 	a, b := net.Pipe()
 	srv := NewServer()
 	srv.Register("T", svc)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	served := make(chan struct{})
 	go func() {
 		defer close(served)
@@ -120,7 +120,7 @@ func connect(t *testing.T, svc service) *Client {
 func TestCallReturnsResults(t *testing.T) {
 	c := connect(t, service{})
 	var sum int
-	if err := c.Call(context.Background(), "T.Add", []any{2, 3}, &sum); err != nil {
+	if err := c.Call(t.Context(), "T.Add", []any{2, 3}, &sum); err != nil {
 		t.Fatal(err)
 	}
 	if sum != 5 {
@@ -145,7 +145,7 @@ func TestNilAndEmptyValuesSurvive(t *testing.T) {
 			var p *point
 			var list []string
 			var m map[string]int
-			if err := c.Call(context.Background(), "T.Echo", []any{tt.p, tt.list, tt.m}, &p, &list, &m); err != nil {
+			if err := c.Call(t.Context(), "T.Echo", []any{tt.p, tt.list, tt.m}, &p, &list, &m); err != nil {
 				t.Fatal(err)
 			}
 			if (p == nil) != (tt.p == nil) || p != nil && *p != *tt.p {
@@ -165,7 +165,7 @@ func TestStreamDeliversItemsInOrderBeforeResults(t *testing.T) {
 	c := connect(t, service{})
 	var got []point
 	var n int
-	err := c.Stream(context.Background(), "T.Count", []any{3}, func(p point) { got = append(got, p) }, &n)
+	err := c.Stream(t.Context(), "T.Count", []any{3}, func(p point) { got = append(got, p) }, &n)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestPipeSendsTheMethodWhatTheCallerFeedsInOrder(t *testing.T) {
 		}
 		feed <- point{-1, -1}
 	}()
-	err := c.Pipe(context.Background(), "T.Double", []any{point{-1, -1}}, feed, func(p point) { got = append(got, p) }, &n)
+	err := c.Pipe(t.Context(), "T.Double", []any{point{-1, -1}}, feed, func(p point) { got = append(got, p) }, &n)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +197,7 @@ func TestPipeSendsTheMethodWhatTheCallerFeedsInOrder(t *testing.T) {
 
 func TestPipeEndsWithItsContextWhileNothingIsFed(t *testing.T) {
 	c := connect(t, service{})
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	feed := make(chan point)
 	answered := make(chan struct{})
 	go func() {
@@ -216,20 +216,20 @@ func TestErrorsKeepWhatTheyAre(t *testing.T) {
 	RegisterErrorType[notFound]("test.notFound")
 	c := connect(t, service{})
 
-	err := c.Call(context.Background(), "T.Fail", []any{"sentinel"})
+	err := c.Call(t.Context(), "T.Fail", []any{"sentinel"})
 	if !errors.Is(err, fs.ErrNotExist) || err.Error() != "open x: file does not exist" {
 		t.Errorf("sentinel: got %v", err)
 	}
-	err = c.Call(context.Background(), "T.Fail", []any{"own"})
+	err = c.Call(t.Context(), "T.Fail", []any{"own"})
 	if !errors.Is(err, errBusy) || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("own sentinel: got %v", err)
 	}
-	err = c.Call(context.Background(), "T.Fail", []any{"typed"})
+	err = c.Call(t.Context(), "T.Fail", []any{"typed"})
 	var nf *notFound
 	if !errors.As(err, &nf) || nf.Name != "main" {
 		t.Errorf("typed: got %v (%v)", err, nf)
 	}
-	err = c.Call(context.Background(), "T.Fail", []any{"plain"})
+	err = c.Call(t.Context(), "T.Fail", []any{"plain"})
 	if err == nil || err.Error() != "plain" || errors.Is(err, ErrClosed) {
 		t.Errorf("plain: got %v", err)
 	}
@@ -238,7 +238,7 @@ func TestErrorsKeepWhatTheyAre(t *testing.T) {
 func TestCancelEndsTheMethodAndTheCall(t *testing.T) {
 	svc := service{started: make(chan struct{}), ended: make(chan error, 1)}
 	c := connect(t, svc)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- c.Call(ctx, "T.Block", nil) }()
 	<-svc.started
@@ -260,7 +260,7 @@ func TestLostConnectionFailsRunningAndLaterCalls(t *testing.T) {
 	svc := service{started: make(chan struct{}), ended: make(chan error, 1)}
 	c := connect(t, svc)
 	done := make(chan error, 1)
-	go func() { done <- c.Call(context.Background(), "T.Block", nil) }()
+	go func() { done <- c.Call(t.Context(), "T.Block", nil) }()
 	<-svc.started
 	c.Close()
 	// The call under way may have run for all its caller knows; one
@@ -268,7 +268,7 @@ func TestLostConnectionFailsRunningAndLaterCalls(t *testing.T) {
 	if err := <-done; !errors.Is(err, ErrLost) || !errors.Is(err, ErrClosed) {
 		t.Errorf("running call returned %v, want ErrLost, an ErrClosed", err)
 	}
-	if err := c.Call(context.Background(), "T.Add", []any{1, 1}, new(int)); !errors.Is(err, ErrClosed) || errors.Is(err, ErrLost) {
+	if err := c.Call(t.Context(), "T.Add", []any{1, 1}, new(int)); !errors.Is(err, ErrClosed) || errors.Is(err, ErrLost) {
 		t.Errorf("later call returned %v, want ErrClosed and not ErrLost", err)
 	}
 	select {
@@ -286,10 +286,10 @@ func TestConcurrentCallsAndLargeValues(t *testing.T) {
 	for i := range 8 {
 		wg.Go(func() {
 			var n, sum int
-			if err := c.Call(context.Background(), "T.Size", []any{big}, &n); err != nil || n != len(big) {
+			if err := c.Call(t.Context(), "T.Size", []any{big}, &n); err != nil || n != len(big) {
 				t.Errorf("Size = %d, %v", n, err)
 			}
-			if err := c.Call(context.Background(), "T.Add", []any{i, i}, &sum); err != nil || sum != 2*i {
+			if err := c.Call(t.Context(), "T.Add", []any{i, i}, &sum); err != nil || sum != 2*i {
 				t.Errorf("Add = %d, %v", sum, err)
 			}
 		})
@@ -301,7 +301,7 @@ func TestResultsComeWithTheError(t *testing.T) {
 	RegisterError("test.errBusy", errBusy)
 	c := connect(t, service{})
 	version := "stale"
-	err := c.Call(context.Background(), "T.Version", nil, &version)
+	err := c.Call(t.Context(), "T.Version", nil, &version)
 	if !errors.Is(err, errBusy) || version != "1.0" {
 		t.Errorf("got %q, %v", version, err)
 	}
@@ -310,7 +310,7 @@ func TestResultsComeWithTheError(t *testing.T) {
 func TestResultReplacesWhatItsVariableHeld(t *testing.T) {
 	c := connect(t, service{})
 	p, list, m := &point{X: 99}, []string{"old"}, map[string]int{"old": 1}
-	if err := c.Call(context.Background(), "T.Echo", []any{&point{Y: 42}, []string{}, map[string]int{}}, &p, &list, &m); err != nil {
+	if err := c.Call(t.Context(), "T.Echo", []any{&point{Y: 42}, []string{}, map[string]int{}}, &p, &list, &m); err != nil {
 		t.Fatal(err)
 	}
 	if *p != (point{Y: 42}) || list == nil || len(list) != 0 || m == nil || len(m) != 0 {
@@ -323,7 +323,7 @@ func TestResultReplacesWhatItsVariableHeld(t *testing.T) {
 func TestCancelEndsAMethodWaitingToStream(t *testing.T) {
 	svc := service{started: make(chan struct{}), ended: make(chan error, 1)}
 	c := connect(t, svc)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	got := 0
 	err := c.Stream(ctx, "T.Flood", nil, func([]byte) {
 		got++
@@ -353,7 +353,7 @@ func TestCallsThatCanNotRunAreRefused(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			err := c.Call(ctx, tt.method, tt.args, new(int))
 			if err == nil || errors.Is(err, ErrClosed) || ctx.Err() != nil {
@@ -363,7 +363,7 @@ func TestCallsThatCanNotRunAreRefused(t *testing.T) {
 	}
 	// The connection is as good as before.
 	var sum int
-	if err := c.Call(context.Background(), "T.Add", []any{2, 3}, &sum); err != nil || sum != 5 {
+	if err := c.Call(t.Context(), "T.Add", []any{2, 3}, &sum); err != nil || sum != 5 {
 		t.Errorf("a call after: %d, %v", sum, err)
 	}
 }
@@ -373,7 +373,7 @@ func TestServeEndsWithItsContext(t *testing.T) {
 	a, b := net.Pipe()
 	srv := NewServer()
 	srv.Register("T", svc)
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	served := make(chan error, 1)
 	go func() { served <- srv.Serve(ctx, b) }()
 	c, err := NewClient(a)
@@ -382,7 +382,7 @@ func TestServeEndsWithItsContext(t *testing.T) {
 	}
 	defer c.Close()
 	done := make(chan error, 1)
-	go func() { done <- c.Call(context.Background(), "T.Block", nil) }()
+	go func() { done <- c.Call(t.Context(), "T.Block", nil) }()
 	<-svc.started
 	cancel()
 	select {

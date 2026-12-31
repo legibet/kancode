@@ -59,7 +59,7 @@ type watch struct {
 // has started.
 func startWatch(t *testing.T, w host.Worktree) *watch {
 	t.Helper()
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	// Room for more than a test's changes: emit is not to wait for the
 	// test to look at them.
 	wt := &watch{changes: make(chan host.Change, 1024), cancel: cancel, done: make(chan struct{})}
