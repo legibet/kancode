@@ -293,10 +293,10 @@ func (k *keyed) lock(ctx context.Context, paths ...string) (unlock func(), err e
 	}
 	modes := make(map[string]bool, len(paths)*4)
 	for _, p := range paths {
-		modes[p] = true
+		modes[filepath.Clean(p)] = true
 	}
 	for _, p := range paths {
-		for cur := p; ; {
+		for cur := filepath.Clean(p); ; {
 			parent := filepath.Dir(cur)
 			if parent == cur {
 				break

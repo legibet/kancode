@@ -1183,6 +1183,20 @@ func TestCanceledWaiterReleasesAncestorLocks(t *testing.T) {
 		if err := <-bDone; err != nil {
 			t.Fatalf("shared waiter behind canceled exclusive waiter: %v", err)
 		}
+
+		// Uncleaned paths (such as trailing slashes or non-native separators)
+		// must still match ancestor keys produced by filepath.Dir.
+		uncleanCtx, cancelUnclean := context.WithCancel(ctx)
+		uncleanErr := make(chan error, 1)
+		go func() {
+			_, err := k.lock(uncleanCtx, "/dir/")
+			uncleanErr <- err
+		}()
+		synctest.Wait()
+		cancelUnclean()
+		if err := <-uncleanErr; !errors.Is(err, context.Canceled) {
+			t.Fatalf("uncleaned directory waiter: %v, want context.Canceled", err)
+		}
 		unlockA()
 	})
 }
