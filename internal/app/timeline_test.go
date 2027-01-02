@@ -425,7 +425,7 @@ func TestTimelineReadErrors(t *testing.T) {
 func TestLocalHistorySaveReloadRestoreFlow(t *testing.T) {
 	sess := testSession(t)
 	histDir := t.TempDir()
-	sess.machine.history = localhistory.New(histDir, true, nil)
+	sess.machine.history = localhistory.New(histDir, sess.machine.paths, true, nil)
 	sess.machine.docs.SetOnSave(localhistory.MaxFileSize, sess.machine.onDocumentSaved)
 	sess.machine.docs.SetOnMove(sess.machine.history.Move)
 

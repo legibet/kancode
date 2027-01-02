@@ -33,7 +33,7 @@ func testSession(t *testing.T) *Session {
 	a.local = &machine{
 		Host: h, app: a, paths: h.Paths(), local: true,
 		docs:     document.NewRegistry(func(fn func()) { posted <- fn }, h, h.Paths(), ""),
-		history:  localhistory.New("", true, nil),
+		history:  localhistory.New("", h.Paths(), true, nil),
 		restored: true,
 		home:     ui.NewSignal(""),
 		git:      ui.NewSignalFunc(gitCheck{}, nil),

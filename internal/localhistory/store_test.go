@@ -4,17 +4,20 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/legibet/kancode/internal/host"
 )
 
 func TestRecordBeforeSaveAndMergeWindow(t *testing.T) {
 	dir := t.TempDir()
 	var mu sync.Mutex
 	var changed []string
-	st := New(dir, true, func(paths []string) {
+	st := New(dir, host.Paths{}, true, func(paths []string) {
 		mu.Lock()
 		changed = append(changed, paths...)
 		mu.Unlock()
@@ -114,7 +117,7 @@ func TestRecordBeforeSaveAndMergeWindow(t *testing.T) {
 }
 
 func TestNewFileNoBeforeAndEmptyBefore(t *testing.T) {
-	st := New(t.TempDir(), true, nil)
+	st := New(t.TempDir(), host.Paths{}, true, nil)
 	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 
 	// Brand-new file has no Before Save.
@@ -140,7 +143,7 @@ func TestNewFileNoBeforeAndEmptyBefore(t *testing.T) {
 
 func TestLimitsAndBlobPruning(t *testing.T) {
 	dir := t.TempDir()
-	st := New(dir, true, nil)
+	st := New(dir, host.Paths{}, true, nil)
 	path := "/work/big.txt"
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
@@ -177,7 +180,7 @@ func TestLimitsAndBlobPruning(t *testing.T) {
 }
 
 func TestMoveFileAndDirectory(t *testing.T) {
-	st := New(t.TempDir(), true, nil)
+	st := New(t.TempDir(), host.Paths{}, true, nil)
 	repo := t.TempDir()
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
@@ -221,8 +224,32 @@ func TestMoveFileAndDirectory(t *testing.T) {
 	}
 }
 
+// A remote machine's directory moves by its own path form, whatever this
+// computer's is.
+func TestMovePOSIXDirectory(t *testing.T) {
+	st := New(t.TempDir(), host.POSIX, true, nil)
+	for _, p := range []string{"/work/pkg/a.go", "/work/pkg/sub/b.go", "/work/pkg2/c.go"} {
+		st.Record(Record{Path: p, Source: SourceSave, After: []byte(p), Time: time.Now()})
+	}
+	st.Move("/work/pkg", "/work/internal/pkg")
+	st.Flush()
+
+	files, err := st.Files()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, f := range files {
+		got = append(got, f.Path)
+	}
+	slices.Sort(got)
+	if want := []string{"/work/internal/pkg/a.go", "/work/internal/pkg/sub/b.go", "/work/pkg2/c.go"}; !slices.Equal(got, want) {
+		t.Errorf("files after the move: %q, want %q", got, want)
+	}
+}
+
 func TestDeleteEntryClearAndPrune(t *testing.T) {
-	st := New(t.TempDir(), true, nil)
+	st := New(t.TempDir(), host.Paths{}, true, nil)
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 	oldFile := "/repo/old.go"
 	newFile := "/repo/new.go"
@@ -263,7 +290,7 @@ func TestDeleteEntryClearAndPrune(t *testing.T) {
 }
 
 func TestDisabledSkipsRecording(t *testing.T) {
-	st := New(t.TempDir(), false, nil)
+	st := New(t.TempDir(), host.Paths{}, false, nil)
 	st.Record(Record{Path: "/repo/a.go", Source: SourceSave, After: []byte("hello"), Time: time.Now()})
 	st.Flush()
 	if entries, _ := st.Entries("/repo/a.go"); len(entries) != 0 {
@@ -273,7 +300,7 @@ func TestDisabledSkipsRecording(t *testing.T) {
 
 func TestCorruptManifestPreserved(t *testing.T) {
 	dir := t.TempDir()
-	st := New(dir, true, nil)
+	st := New(dir, host.Paths{}, true, nil)
 	p := filepath.Join(t.TempDir(), "keep.go")
 	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
 
