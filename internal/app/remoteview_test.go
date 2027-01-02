@@ -97,20 +97,21 @@ func TestPathRows(t *testing.T) {
 		}
 	}
 
-	type answer struct {
-		path   string
-		exists bool
-	}
-	var got []answer
-	p := &pathPick{save: true, accept: func(path string, exists bool) { got = append(got, answer{path, exists}) }}
-	accept := func(text string, row int) {
+	var got []string
+	p := &pathPick{save: true, accept: func(path string) { got = append(got, path) }}
+	saveRow := func(text string) quickItem {
 		items, _ := p.rows(m, splitTyped(text, "/home/me"), entries)
-		items[row].accept()
+		items[0].accept()
+		return items[0]
 	}
-	accept("~/new.go", 0)
-	accept("~/a.go", 0)
-	if want := []answer{{"/home/me/new.go", false}, {"/home/me/a.go", true}}; !slices.Equal(got, want) {
-		t.Errorf("saved to %+v, want %+v", got, want)
+	if detail := saveRow("~/new.go").detail; detail != "" {
+		t.Errorf("new file detail = %q, want empty", detail)
+	}
+	if detail, want := saveRow("~/a.go").detail, "Replaces the file there"; detail != want {
+		t.Errorf("existing file detail = %q, want %q", detail, want)
+	}
+	if want := []string{"/home/me/new.go", "/home/me/a.go"}; !slices.Equal(got, want) {
+		t.Errorf("saved to %q, want %q", got, want)
 	}
 	items, _ := p.rows(m, splitTyped("~/new.go", "/home/me"), entries)
 	if got, want := items[2].complete, "~/src/new.go"; got != want {
