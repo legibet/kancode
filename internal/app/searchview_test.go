@@ -1,7 +1,6 @@
 package app
 
 import (
-	"context"
 	"fmt"
 	"maps"
 	"os"
@@ -59,7 +58,7 @@ func TestSearchWorktree(t *testing.T) {
 			open[rel] = editor.NewBuffer(text).Snapshot()
 		}
 		found := map[string]int{}
-		limitHit, err := searchWorktree(context.Background(), wt, q, m, host.SearchOptions{}, open, func(fm search.FileMatches) {
+		limitHit, err := searchWorktree(t.Context(), wt, q, m, host.SearchOptions{}, open, func(fm search.FileMatches) {
 			found[fm.Path] += len(fm.Matches)
 		})
 		if err != nil {
