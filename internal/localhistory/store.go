@@ -480,11 +480,6 @@ func (s *Store) clearLocked() error {
 }
 
 func (s *Store) moveLocked(from, to string) []string {
-	from = s.paths.Clean(from)
-	to = s.paths.Clean(to)
-	if from == to {
-		return nil
-	}
 	var moved []string
 
 	// Fast path: exact file directory exists.
@@ -520,8 +515,7 @@ func (s *Store) moveLocked(from, to string) []string {
 		if !ok {
 			continue
 		}
-		dst := s.paths.At(to, rel)
-		todo = append(todo, pendingMove{dir: dir, m: m, dst: dst})
+		todo = append(todo, pendingMove{dir: dir, m: m, dst: s.paths.At(to, rel)})
 	}
 	for _, pm := range todo {
 		if err := s.migrateFileLocked(pm.dir, pm.m, pm.dst); err == nil {

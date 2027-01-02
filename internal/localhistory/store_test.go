@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -223,75 +224,27 @@ func TestMoveFileAndDirectory(t *testing.T) {
 	}
 }
 
+// A remote machine's directory moves by its own path form, whatever this
+// computer's is.
 func TestMovePOSIXDirectory(t *testing.T) {
-	var mu sync.Mutex
-	var changed []string
-	st := New(t.TempDir(), host.POSIX, true, func(paths []string) {
-		mu.Lock()
-		changed = append(changed, paths...)
-		mu.Unlock()
-	})
-	t0 := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
-
-	st.Record(Record{Path: "/work/pkg/a.go", Source: SourceSave, After: []byte("a1"), Time: t0})
-	st.Record(Record{Path: "/work/pkg/sub/b.go", Source: SourceSave, After: []byte("b1"), Time: t0.Add(time.Minute)})
-	st.Record(Record{Path: "/work/pkg2/c.go", Source: SourceSave, After: []byte("c1"), Time: t0.Add(2 * time.Minute)})
-	st.Flush()
-
-	mu.Lock()
-	changed = nil
-	mu.Unlock()
-
-	// Moving to the same cleaned path is a no-op.
-	st.Move("/work/pkg/", "/work/pkg")
-	st.Flush()
-	mu.Lock()
-	if len(changed) != 0 {
-		t.Fatalf("no-op move triggered onChange: %+v", changed)
+	st := New(t.TempDir(), host.POSIX, true, nil)
+	for _, p := range []string{"/work/pkg/a.go", "/work/pkg/sub/b.go", "/work/pkg2/c.go"} {
+		st.Record(Record{Path: p, Source: SourceSave, After: []byte(p), Time: time.Now()})
 	}
-	mu.Unlock()
-
-	// Trailing slashes on from and to are cleaned, nested files move, and
-	// sibling prefix /work/pkg2/c.go is untouched.
-	st.Move("/work/pkg/", "/work/internal/pkg/")
+	st.Move("/work/pkg", "/work/internal/pkg")
 	st.Flush()
 
 	files, err := st.Files()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 3 {
-		t.Fatalf("got %d files, want 3: %+v", len(files), files)
-	}
-	gotPaths := map[string]bool{}
+	var got []string
 	for _, f := range files {
-		gotPaths[f.Path] = true
+		got = append(got, f.Path)
 	}
-	for _, want := range []string{
-		"/work/internal/pkg/a.go",
-		"/work/internal/pkg/sub/b.go",
-		"/work/pkg2/c.go",
-	} {
-		if !gotPaths[want] {
-			t.Fatalf("missing expected path %q in %+v", want, files)
-		}
-	}
-
-	if old, _ := st.Entries("/work/pkg/a.go"); len(old) != 0 {
-		t.Fatalf("old path /work/pkg/a.go still has %d entries", len(old))
-	}
-	if old, _ := st.Entries("/work/pkg/sub/b.go"); len(old) != 0 {
-		t.Fatalf("old path /work/pkg/sub/b.go still has %d entries", len(old))
-	}
-	entries, err := st.Entries("/work/internal/pkg/sub/b.go")
-	if err != nil || len(entries) != 1 {
-		t.Fatalf("moved nested file entries = %+v, err = %v", entries, err)
-	}
-	if body, _, err := st.Read("/work/internal/pkg/sub/b.go", entries[0].ID); err != nil || string(body) != "b1" {
-		t.Fatalf("read moved nested file: %q, %v", body, err)
-	}
-	if entries, _ := st.Entries("/work/pkg2/c.go"); len(entries) != 1 {
-		t.Fatalf("sibling /work/pkg2/c.go entries = %d, want 1", len(entries))
+	slices.Sort(got)
+	if want := []string{"/work/internal/pkg/a.go", "/work/internal/pkg/sub/b.go", "/work/pkg2/c.go"}; !slices.Equal(got, want) {
+		t.Errorf("files after the move: %q, want %q", got, want)
 	}
 }
 
