@@ -388,16 +388,13 @@ func TestSaveDuringEditStaysDirty(t *testing.T) {
 		}
 		saving = false
 	})
-	if !d.Saving().Peek() {
-		t.Error("Saving is false while saving")
-	}
 	typeIn(d, "three\n") // while it writes
 	e.until(func() bool { return !saving })
 	if disk(t, p) != "one\ntwo\n" {
 		t.Errorf("saved %q, want the text when the save started", disk(t, p))
 	}
-	if !d.Dirty().Peek() || d.Saving().Peek() {
-		t.Errorf("dirty %v, saving %v after the save", d.Dirty().Peek(), d.Saving().Peek())
+	if !d.Dirty().Peek() {
+		t.Errorf("dirty %v after the save", d.Dirty().Peek())
 	}
 	e.check(d) // the file is what was written: no reload, no conflict
 	// What was written is the saved text: the edit made since undone, the

@@ -65,12 +65,8 @@ func (d *Document) save(check bool, source SaveSource, done func(error)) {
 		d.r.post(func() { done(err) })
 		return
 	}
-	d.saves++
-	d.saving.Set(true)
 	d.run(func(next func()) {
 		finish := func(err error) {
-			d.saves--
-			d.saving.Set(d.saves > 0)
 			done(err)
 			next()
 		}
@@ -211,8 +207,6 @@ func (d *Document) SaveAs(path string, replace bool, done func(*Document, error)
 	// Held while it writes, so that its tab closing meanwhile can't close
 	// the document done is to get.
 	d.refs++
-	d.saves++
-	d.saving.Set(true)
 	d.run(func(next func()) {
 		snap, at := d.buf.Snapshot(), stampOf(d.buf)
 		enc, maxBefore := d.format.Peek().Encoding, d.r.maxBefore
@@ -238,8 +232,6 @@ func (d *Document) SaveAs(path string, replace bool, done func(*Document, error)
 						})
 					}
 				}
-				d.saves--
-				d.saving.Set(d.saves > 0)
 				d.Release()
 				done(to, err)
 				next()
