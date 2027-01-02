@@ -1,6 +1,8 @@
 package preview
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -19,10 +21,12 @@ type PDF struct {
 	win  *mygo.Window
 	path string
 	// fetch brings the file from another machine, nil for one of this
-	// computer; file is where the web view reads it, set by ready.
-	fetch func() (string, error)
-	file  string
-	view  *mygo.WebView // nil until the tab first shows
+	// computer, and cancel ends it; file is where the web view reads it,
+	// set by ready.
+	fetch  func(context.Context) (string, error)
+	cancel context.CancelFunc
+	file   string
+	view   *mygo.WebView // nil until the tab first shows
 	// failed tells why the page can't show the PDF, "" while it can; set on the
 	// main thread. noView tells why there is no web view at all.
 	failed *ui.Signal[string]
@@ -43,9 +47,10 @@ type PDF struct {
 //
 // A web view reads files of this computer only. For a file of another
 // machine, fetch copies it here and returns the copy's path; it is called
-// once, on a goroutine. It is nil for a file of this computer, which also
-// opens in the system's PDF app.
-func NewPDF(win *mygo.Window, path string, fetch func() (string, error)) *PDF {
+// once, on a goroutine. The copy is the tab's own, deleted with it. fetch
+// is nil for a file of this computer, which also opens in the system's PDF
+// app.
+func NewPDF(win *mygo.Window, path string, fetch func(context.Context) (string, error)) *PDF {
 	return &PDF{win: win, path: path, fetch: fetch, failed: ui.NewSignal(""), ready: ui.NewSignal(false)}
 }
 
@@ -81,13 +86,15 @@ func (p *PDF) open() error {
 			_ = mygo.Shell.OpenExternal(e.URL)
 		}
 	})
+	ctx, cancel := context.WithCancel(context.Background())
+	p.cancel = cancel
 	// The rules compile once, off the main thread; the file loads after
 	// them (View), so that nothing it asks for reaches the network.
 	go func() {
 		file, err := p.path, error(nil)
 		var fetching sync.WaitGroup
 		if p.fetch != nil {
-			fetching.Go(func() { file, err = p.fetch() })
+			fetching.Go(func() { file, err = p.fetch(ctx) })
 		}
 		rules := offlineRules()
 		fetching.Wait()
@@ -97,17 +104,34 @@ func (p *PDF) open() error {
 				return
 			}
 			p.rules, p.file = rules, file
+			if p.closed {
+				p.removeCopy()
+				return
+			}
 			p.ready.Set(true)
 		})
 	}()
 	return nil
 }
 
-// Close destroys the web view, as the tab closes.
+// Close destroys the web view and deletes the copy it showed, as the tab
+// closes.
 func (p *PDF) Close() {
 	p.closed = true
 	if p.view != nil {
+		p.cancel()
 		p.view.Destroy()
+		p.removeCopy()
+	}
+}
+
+// removeCopy deletes the copy of another machine's file, if it is here:
+// only once the web view is destroyed, which may read it at any time
+// before. Where the system won't delete a file still held open, as
+// Windows, the copy may stay, until the app next starts.
+func (p *PDF) removeCopy() {
+	if p.fetch != nil && p.file != "" {
+		os.Remove(p.file)
 	}
 }
 

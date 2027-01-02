@@ -2,7 +2,6 @@ package app
 
 import (
 	"context"
-	"fmt"
 	"io/fs"
 	"os"
 	"path"
@@ -79,14 +78,14 @@ func (sess *Session) viewerTab(kind tabKind, path string, asPreview bool) *Tab {
 		sess.readImage(t)
 	case tabPDF:
 		// Its web view is made as the tab first shows.
-		var fetch func() (string, error)
+		var fetch func(context.Context) (string, error)
 		if m := sess.machine; !m.local {
-			fetch = func() (string, error) {
-				dir, err := mygo.App.Path(mygo.PathCache)
+			fetch = func(ctx context.Context) (string, error) {
+				dir, err := pdfCopiesDir()
 				if err != nil {
 					return "", err
 				}
-				return m.fetchPDF(sess.ctx, path, filepath.Join(dir, "PDFs"))
+				return m.fetchPDF(ctx, path, dir)
 			}
 		}
 		t.pdf = preview.NewPDF(sess.win.native, path, fetch)
@@ -118,19 +117,19 @@ func (sess *Session) readImage(t *Tab) {
 	}()
 }
 
-// fetchPDF copies the PDF at path to this computer, into dir, and returns
-// the copy's path. Its name tells the machine, and the file's path, size
-// and time, so that a file that didn't change is copied once.
-func (m *machine) fetchPDF(ctx context.Context, path, dir string) (string, error) {
-	info, err := m.Stat(ctx, path)
+// pdfCopiesDir returns the directory of the copies of other machines'
+// PDFs, each deleted with the tab showing it.
+func pdfCopiesDir() (string, error) {
+	dir, err := mygo.App.Path(mygo.PathCache)
 	if err != nil {
 		return "", err
 	}
-	id := fmt.Sprintf("%s\x00%s\x00%d\x00%d", m.id, info.Path, info.Size, info.ModTime.UnixNano())
-	file := filepath.Join(dir, fmt.Sprintf("%x.pdf", host.HashOf([]byte(id))))
-	if _, err := os.Stat(file); err == nil {
-		return file, nil
-	}
+	return filepath.Join(dir, "PDFs"), nil
+}
+
+// fetchPDF copies the PDF at path to this computer, into a new file in
+// dir, and returns the copy's path.
+func (m *machine) fetchPDF(ctx context.Context, path, dir string) (string, error) {
 	f, err := m.ReadFile(ctx, path, host.Hash{})
 	if err != nil {
 		return "", err
@@ -138,7 +137,22 @@ func (m *machine) fetchPDF(ctx context.Context, path, dir string) (string, error
 	if !f.Exists {
 		return "", fs.ErrNotExist
 	}
-	return file, writeAtomic(file, f.Data)
+	if err := os.MkdirAll(dir, 0o777); err != nil {
+		return "", err
+	}
+	tmp, err := os.CreateTemp(dir, "*.pdf")
+	if err != nil {
+		return "", err
+	}
+	_, err = tmp.Write(f.Data)
+	if cerr := tmp.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(tmp.Name())
+		return "", err
+	}
+	return tmp.Name(), nil
 }
 
 // reloadImages asks again for the images in or under dir, as a watch

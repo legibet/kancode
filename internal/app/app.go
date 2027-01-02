@@ -139,6 +139,11 @@ func Run() {
 	})
 	mygo.App.WhenReady(func() {
 		a.installMenu()
+		// Copies of PDFs a crash left, or that could not be deleted with
+		// their tabs: none is shown yet.
+		if dir, err := pdfCopiesDir(); err == nil {
+			os.RemoveAll(dir)
+		}
 		for _, m := range a.machines() {
 			m.restoreBackups()
 			m.history.PruneAsync()
